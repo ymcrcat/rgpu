@@ -26,6 +26,7 @@
 #include <cuda_runtime_api.h>
 
 #include "client/rpc.h"
+#include "client/muse_arena.h"
 
 #if CUDART_VERSION >= 13000
 static_assert(CUDART_VERSION == 13020, "Expected CUDA 13.2 headers");
@@ -669,6 +670,10 @@ cudaError_t cudaDeviceReset(void) {
     }
   }
   g_primary.clear();
+  if (rgpu::muse_wan()) {
+    rgpu::muse_arena().reset();
+    rgpu::clear_node_types();
+  }
   // Every thread's selection named a context just released, not only this
   // thread's.
   g_ctx_gen.fetch_add(1, std::memory_order_relaxed);
@@ -692,7 +697,8 @@ cudaError_t cudaMalloc(void** devPtr, size_t size) {
   CUdeviceptr d = 0;
   // The driver rejects a zero-byte allocation; the runtime returns a pointer
   // that can be freed, so ask for one byte.
-  r = cuMemAlloc(&d, size ? size : 1);
+  if (rgpu::muse_wan() && t_device == 0) d = rgpu::muse_arena().weight(size);
+  if (!d) r = cuMemAlloc(&d, size ? size : 1);
   if (r != CUDA_SUCCESS) return record_cu(r);
   note_alloc(d, size ? size : 1);
   *devPtr = reinterpret_cast<void*>(d);
@@ -704,6 +710,10 @@ cudaError_t cudaFree(void* devPtr) {
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
   auto d = reinterpret_cast<CUdeviceptr>(devPtr);
+  if (rgpu::muse_wan() && rgpu::muse_arena().release(d, 0, false)) {
+    forget_alloc(d);
+    return cudaSuccess;
+  }
   r = cuMemFree(d);
   if (r == CUDA_SUCCESS) forget_alloc(d);
   return record_cu(r);
@@ -889,6 +899,10 @@ cudaError_t cudaSetDeviceFlags(unsigned int flags) {
 cudaError_t cudaStreamIsCapturing(cudaStream_t stream,
                                   enum cudaStreamCaptureStatus* pStatus) {
   if (!pStatus) return record(cudaErrorInvalidValue);
+  if (rgpu::muse_wan() && !rgpu::muse_arena().capturing()) {
+    *pStatus = cudaStreamCaptureStatusNone;
+    return cudaSuccess;
+  }
   CUstreamCaptureStatus st = CU_STREAM_CAPTURE_STATUS_NONE;
   CUresult r = cuStreamIsCapturing(reinterpret_cast<CUstream>(stream), &st);
   // The enumerations line up value for value.
@@ -931,6 +945,11 @@ cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t stream) {
 cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t stream) {
   if (!devPtr) return cudaSuccess;
   auto d = reinterpret_cast<CUdeviceptr>(devPtr);
+  if (rgpu::muse_wan() &&
+      rgpu::muse_arena().release(d, reinterpret_cast<uint64_t>(stream), true)) {
+    forget_alloc(d);
+    return cudaSuccess;
+  }
   CUresult r = cuMemFreeAsync(d, reinterpret_cast<CUstream>(stream));
   if (r == CUDA_SUCCESS) forget_alloc(d);
   return record_cu(r);
@@ -1209,9 +1228,11 @@ cudaError_t cudaStreamBeginCapture(cudaStream_t stream,
                                    cudaStreamCaptureMode mode) {
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
-  return record_cu(cuStreamBeginCapture_v2(
+  r = cuStreamBeginCapture_v2(
       reinterpret_cast<CUstream>(stream),
-      static_cast<CUstreamCaptureMode>(mode)));
+      static_cast<CUstreamCaptureMode>(mode));
+  if (r == CUDA_SUCCESS && rgpu::muse_wan()) rgpu::muse_arena().set_capture(true);
+  return record_cu(r);
 }
 
 cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* pGraph) {
@@ -1219,6 +1240,7 @@ cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* pGraph) {
   if (r != CUDA_SUCCESS) return record_cu(r);
   CUgraph g = nullptr;
   r = cuStreamEndCapture(reinterpret_cast<CUstream>(stream), &g);
+  if (rgpu::muse_wan()) rgpu::muse_arena().set_capture(false);
   if (r == CUDA_SUCCESS && pGraph) *pGraph = reinterpret_cast<cudaGraph_t>(g);
   return record_cu(r);
 }
@@ -1307,6 +1329,7 @@ cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t* nodes,
 cudaError_t cudaGraphDestroy(cudaGraph_t graph) {
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
+  if (rgpu::muse_wan()) rgpu::clear_node_types();
   return record_cu(cuGraphDestroy(reinterpret_cast<CUgraph>(graph)));
 }
 
@@ -1422,7 +1445,10 @@ cudaError_t cudaMallocFromPoolAsync(void** ptr, size_t size, cudaMemPool_t pool,
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
   CUdeviceptr d = 0;
-  r = cuMemAllocFromPoolAsync(&d, size ? size : 1, pool, stream);
+  if (rgpu::muse_wan() && t_device == 0)
+    d = rgpu::muse_arena().take(size, reinterpret_cast<uint64_t>(pool),
+                                reinterpret_cast<uint64_t>(stream));
+  if (!d) r = cuMemAllocFromPoolAsync(&d, size ? size : 1, pool, stream);
   if (r != CUDA_SUCCESS) return record_cu(r);
   note_alloc(d, size ? size : 1);
   *ptr = reinterpret_cast<void*>(d);
@@ -1432,7 +1458,8 @@ cudaError_t cudaMallocFromPoolAsync(void** ptr, size_t size, cudaMemPool_t pool,
 cudaError_t cudaGraphNodeGetType(cudaGraphNode_t node, cudaGraphNodeType* type) {
   if (!type) return record(cudaErrorInvalidValue);
   CUgraphNodeType t;
-  CUresult r = cuGraphNodeGetType(node, &t);
+  CUresult r = rgpu::muse_wan() && rgpu::cached_node_type(node, &t)
+                   ? CUDA_SUCCESS : cuGraphNodeGetType(node, &t);
   if (r == CUDA_SUCCESS) *type = static_cast<cudaGraphNodeType>(t);
   return record_cu(r);
 }

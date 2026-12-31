@@ -63,7 +63,11 @@ auto& g_queued = *new std::vector<uint8_t>();
 // destructor is heap corruption rather than a wrong count. Printed from an
 // atexit handler instead, which runs before static destruction.
 struct Stats {
-  uint64_t round_trips = 0;
+  uint64_t round_trips = 0, checkpoints = 0, replays = 0;
+  size_t peak_requests = 0, peak_bytes = 0;
+  uint64_t receipt_wait_us = 0;
+  std::map<uint32_t, uint64_t> wait_us;
+  std::map<uint32_t, uint64_t> sent;
   uint64_t async_calls = 0;
   uint64_t bytes_out = 0;
   uint64_t bytes_in = 0;
@@ -77,13 +81,20 @@ struct Stats {
                  "%.1f MiB out, %.1f MiB in\n",
                  (unsigned long long)round_trips, (unsigned long long)async_calls,
                  bytes_out / 1048576.0, bytes_in / 1048576.0);
+    std::fprintf(stderr, "[rgpu] %llu window receipts, %llu copy list replays\n",
+                 (unsigned long long)checkpoints, (unsigned long long)replays);
+    if (checkpoints)
+      std::fprintf(stderr, "[rgpu] peak window %zu calls / %zu logical bytes, "
+                           "%.2f ms waiting for receipts\n",
+                   peak_requests, peak_bytes, receipt_wait_us / 1000.0);
     std::vector<std::pair<uint64_t, uint32_t>> top;
     for (const auto& kv : by_api) top.emplace_back(kv.second, kv.first);
     std::sort(top.rbegin(), top.rend());
-    for (size_t i = 0; i < top.size() && i < 15; i++) {
-      std::fprintf(stderr, "[rgpu]   %8llu  %s (0x%x)\n",
-                   (unsigned long long)top[i].first, api_name(top[i].second),
-                   top[i].second);
+    for (size_t i = 0; i < top.size(); i++) {
+      auto id = top[i].second;
+      std::fprintf(stderr, "[rgpu] %8llu %s (0x%x) %.2f ms blocked, %llu bytes sent\n",
+                   (unsigned long long)top[i].first, call_name(id), id,
+                   wait_us[id] / 1000.0, (unsigned long long)sent[id]);
     }
   }
 };
@@ -555,6 +566,7 @@ uint32_t queue_one_locked(uint32_t api_id, const Buffer& req, uint32_t flags,
   g_queued.insert(g_queued.end(), hb, hb + sizeof(h));
   g_queued.insert(g_queued.end(), req.data().begin(), req.data().end());
   g_stats.bytes_out += sizeof(h) + req.size();
+  g_stats.sent[api_id] += sizeof(h) + req.size();
 
   // Kept until a reply proves the server has it. Everything still in the send
   // queue is in here too, so a reconnect replays from here and starts the
@@ -587,10 +599,119 @@ bool flush_locked() {
   return ok;
 }
 
+bool muse_wan() {
+  static const bool enabled = env_int("RGPU_MUSE_WAN", 0) == 1 && batching();
+  return enabled;
+}
+
+namespace {
+// One cumulative receipt in flight. Send the next half-window while the
+// previous receipt travels back. Keeping only one reply outstanding preserves
+// the server's single-reply reconnect contract. No reader thread is needed.
+void emit_copies();
+struct Window {
+  size_t requests = 0, bytes = 0;
+  size_t sent_requests = 0, sent_bytes = 0;
+  uint32_t receipt = 0;
+  const size_t half_count = std::max(0, env_int("RGPU_WINDOW_REQUESTS",
+                                               muse_wan() ? 32768 : 0)) / 2;
+  const size_t half_bytes = std::max(0, env_int("RGPU_WINDOW_BYTES",
+                                               muse_wan() ? 32 << 20 : 0)) / 2;
+
+  bool drain() {
+    sent_requests = requests;
+    sent_bytes = bytes;
+    requests = bytes = 0;
+    if (!receipt) return true;
+    const auto started = std::chrono::steady_clock::now();
+    RspHeader rh{};
+    std::vector<uint8_t> payload;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      if (recv_frame(g_fd, kMagicRsp, &rh, &payload) && rh.req_id == receipt) {
+        g_stats.receipt_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        g_last_reply = receipt;
+        forget_acked_locked(receipt);
+        receipt = 0;
+        g_stats.bytes_in += sizeof(rh) + payload.size();
+        return rh.result == CUDA_SUCCESS;
+      }
+      drop_connection_locked("window receipt lost");
+      if (attempt || !reconnect_locked()) break;
+    }
+    // An unanswered receipt can have later frames queued behind it.
+    // Never resume that stream with an ambiguous next response.
+    g_session_gone = true;
+    return false;
+  }
+
+  bool advance(size_t n) {
+    if (!half_count && !half_bytes) return true;
+    bytes += n;
+    ++requests;
+    g_stats.peak_requests = std::max(g_stats.peak_requests,
+                                     requests + (receipt ? sent_requests : 0));
+    g_stats.peak_bytes = std::max(g_stats.peak_bytes, bytes + (receipt ? sent_bytes : 0));
+    if ((!half_count || requests < half_count) && (!half_bytes || bytes < half_bytes))
+      return true;
+    if (!drain()) return false;
+    if (muse_wan()) emit_copies();
+    receipt = queue_one_locked(API_rgpu_checkpoint, Buffer{}, 0, this_thread_id());
+    ++g_stats.checkpoints;
+    return flush_locked() || reconnect_locked();
+  }
+};
+Window& window() {
+  static auto* w = new Window();
+  return *w;
+}
+
+// Up to 2 MiB of copy descriptors per session. A hit requires equality of
+// every source, destination, length and stream. A new generation on eviction
+// makes a missing server definition an error, never a different copy.
+struct Copies {
+  Buffer list;
+  uint32_t issuer = 0;
+  uint64_t generation = 0;
+  std::map<std::vector<uint8_t>, uint64_t> known;
+  std::vector<uint8_t> slots[256];
+
+  void emit() {
+    if (!list.size()) return;
+    if (list.size() == 32) {
+      queue_frame_locked(API_cuMemcpyDtoDAsync_v2, list, kFlagNoReply, issuer);
+    } else {
+      Buffer cmd;
+      auto hit = known.find(list.data());
+      if (hit != known.end()) {
+        cmd.put<uint64_t>(hit->second);
+        cmd.put<uint32_t>(0);
+        ++g_stats.replays;
+      } else {
+        auto& slot = slots[++generation % 256];
+        known.erase(slot);
+        slot = list.data();
+        known.emplace(slot, generation);
+        cmd.put<uint64_t>(generation);
+        cmd.put<uint32_t>(list.size() / 32);
+        cmd.put_bytes(slot.data(), slot.size());
+      }
+      queue_frame_locked(API_rgpu_copy_list, cmd, kFlagNoReply, issuer);
+    }
+    list = Buffer{};
+  }
+};
+Copies& copies() {
+  static auto* c = new Copies();
+  return *c;
+}
+void emit_copies() { copies().emit(); }
+}  // namespace
+
 SyncMode sync_mode() {
   static const SyncMode v = [] {
     const int set = env_int("RGPU_LAZY_SYNC", -1);
-    if (set < 0) return SyncMode::kAfterUploads;
+    if (set < 0) return muse_wan() ? SyncMode::kQueued : SyncMode::kAfterUploads;
     return set == 0 ? SyncMode::kWait : SyncMode::kQueued;
   }();
   return v;
@@ -606,7 +727,10 @@ void arm_exit_flush() {
   std::call_once(once, [] {
     std::atexit([] {
       std::unique_lock<std::mutex> lk(g_mu, std::try_to_lock);
-      if (lk.owns_lock() && g_fd >= 0) flush_locked();
+      if (lk.owns_lock() && g_fd >= 0) {
+        if (muse_wan()) copies().emit();
+        flush_locked();
+      }
     });
   });
 }
@@ -625,8 +749,18 @@ CUresult call_async(uint32_t api_id, const Buffer& req) {
 
   if (verbose()) log("~> %s (%zu bytes, no reply)", api_name(api_id), req.size());
 
-  queue_frame_locked(api_id, req, kFlagNoReply, thread_id);
+  if (muse_wan() && api_id == API_cuMemcpyDtoDAsync_v2 && req.size() == 32) {
+    auto& c = copies();
+    if (thread_id != c.issuer) c.emit();
+    c.issuer = thread_id;
+    c.list.put_bytes(req.data().data(), req.size());
+    if (c.list.size() == 256 * 32) c.emit();
+  } else {
+    if (muse_wan()) copies().emit();
+    queue_frame_locked(api_id, req, kFlagNoReply, thread_id);
+  }
   g_stats.async_calls++;
+  if (!window().advance(sizeof(ReqHeader) + req.size())) return CUDA_ERROR_UNKNOWN;
   static const size_t flush_bytes = static_cast<size_t>(
       env_int("RGPU_FLUSH_BYTES", static_cast<int>(kQueueFlushBytes)));
   // A disconnect can surface mid-batch, before the next synchronous call.
@@ -639,6 +773,20 @@ CUresult call_async(uint32_t api_id, const Buffer& req) {
 }
 
 CUresult call(uint32_t api_id, const Buffer& req, Buffer* rsp) {
+  // Glimmer's observable host boundary is the blocking token readback.
+  // Preserve the exact commands (including waits) and order on the GPU.
+  // Synchronous upload data is already owned by req at this point.
+  if (muse_wan()) {
+    switch (api_id) {
+      case API_cuEventSynchronize:
+        if (sync_mode() != SyncMode::kQueued) break;
+        [[fallthrough]];
+      case API_cuGraphLaunch:
+      case API_cuMemcpyHtoD_v2:
+      case API_cuMemcpyDtoDAsync_v2:
+        return call_async(api_id, req);
+    }
+  }
   // ponytail: one connection under a global lock. Per-thread connections only
   // if profiling shows contention; correctness first.
   const uint32_t thread_id = this_thread_id();
@@ -649,6 +797,9 @@ CUresult call(uint32_t api_id, const Buffer& req, Buffer* rsp) {
 
   // Anything queued goes out ahead of this call, in one write, so the server
   // sees the same order the application issued.
+  const auto started = std::chrono::steady_clock::now();
+  if (muse_wan()) copies().emit();
+  if (!window().drain()) return CUDA_ERROR_UNKNOWN;
   const uint32_t expect_id = queue_frame_locked(api_id, req, 0, thread_id);
 
   // Two goes: one on the connection we have, and if that breaks, one on a
@@ -679,6 +830,11 @@ CUresult call(uint32_t api_id, const Buffer& req, Buffer* rsp) {
 
     g_last_reply = rh.req_id;
     forget_acked_locked(rh.req_id);
+    g_stats.wait_us[api_id] += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    // This full reply covers everything queued, even a single upload that
+    // exceeded the replay budget. Future batches can be retained again.
+    g_replay_possible = true;
     g_stats.round_trips++;
     g_stats.by_api[api_id]++;
     g_stats.bytes_in += sizeof(rh) + payload.size();

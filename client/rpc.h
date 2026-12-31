@@ -12,6 +12,11 @@
 
 namespace rgpu {
 
+// Opt-in profile for a single-device, single-worker inference process.
+bool muse_wan();
+bool cached_node_type(CUgraphNode node, CUgraphNodeType* type);
+void clear_node_types();
+
 // Sends one call and waits for its reply. Anything queued by call_async is
 // sent first, so ordering is preserved. Returns the remote CUresult, or a
 // local error if the connection failed.

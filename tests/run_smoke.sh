@@ -800,6 +800,12 @@ fi
 if [[ ${2:-} == ON ]]; then
   LD_LIBRARY_PATH="$BUILD" RGPU_SERVER="127.0.0.1:$PORT" \
     "$BUILD/cudart13_smoke" || rc=1
+  wan_out=$(LD_LIBRARY_PATH="$BUILD" RGPU_SERVER="127.0.0.1:$PORT" \
+    RGPU_TEST_WAN=1 RGPU_MUSE_WAN=1 RGPU_STATS=1 RGPU_WINDOW_REQUESTS=32 \
+    RGPU_WINDOW_BYTES=2048 "$BUILD/cudart13_smoke" 2>&1) || rc=1
+  echo "$wan_out"
+  grep -Eq '[1-9][0-9]* window receipts, [1-9][0-9]* copy list replays' <<<"$wan_out" || rc=1
+  if grep -q cuGraphNodeGetType <<<"$wan_out"; then rc=1; fi
 fi
 
 # The runtime API path, if it was built. Our libcudart must come first so the

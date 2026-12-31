@@ -11,6 +11,7 @@
 //   LD_LIBRARY_PATH=third_party/cudart:build ./cudart_smoke
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -52,7 +53,70 @@ static int g_failures = 0;
     }                                                                      \
   } while (0)
 
+#if CUDART_VERSION >= 13000
+static int wan_test() {
+  void *src = nullptr, *dst = nullptr;
+  CHECK(cudaMalloc(&src, 512));
+  CHECK(cudaMalloc(&dst, 512));
+  for (int pass = 1; pass <= 3; ++pass) {
+    unsigned char input[512], output[512]{};
+    std::memset(input, pass, sizeof(input));
+    CHECK(cudaMemcpy(src, input, sizeof(input), cudaMemcpyHostToDevice));
+    for (int i = 0; i < 512; ++i)
+      CHECK(cudaMemcpyAsync(static_cast<char*>(dst) + i, static_cast<char*>(src) + i,
+                            1, cudaMemcpyDeviceToDevice, nullptr));
+    CHECK(cudaMemcpy(output, dst, sizeof(output), cudaMemcpyDeviceToHost));
+    EXPECT(!std::memcmp(input, output, sizeof(input)), "replay must copy new data");
+  }
+  cudaStream_t stream{};
+  CHECK(cudaStreamCreate(&stream));
+  cudaMemPoolProps props{};
+  props.allocType = cudaMemAllocationTypePinned;
+  props.location.type = cudaMemLocationTypeDevice;
+  cudaMemPool_t pool{};
+  CHECK(cudaMemPoolCreate(&pool, &props));
+  void *a = nullptr, *b = nullptr, *c = nullptr;
+  CHECK(cudaMallocFromPoolAsync(&a, 512, pool, stream));
+  CHECK(cudaFreeAsync(a, stream));
+  CHECK(cudaMallocFromPoolAsync(&b, 512, pool, nullptr));
+  CHECK(cudaMallocFromPoolAsync(&c, 512, pool, stream));
+  EXPECT(b != a && c == a, "same-stream reuse only");
+  CHECK(cudaFreeAsync(b, nullptr));
+  CHECK(cudaFreeAsync(c, stream));
+  cudaGraph_t graph{};
+  CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  CHECK(cudaMallocFromPoolAsync(&c, 512, pool, stream));
+  EXPECT(c != a, "capture must not reuse eager storage");
+  CHECK(cudaFreeAsync(c, stream));
+  CHECK(cudaStreamEndCapture(stream, &graph));
+  size_t n = 2;
+  cudaGraphNode_t nodes[2]{};
+  CHECK(cudaGraphGetNodes(graph, nodes, &n));
+  EXPECT(n == 2, "fake graph size");
+  cudaGraphNodeType type{};
+  CHECK(cudaGraphNodeGetType(nodes[0], &type));
+  EXPECT(type == cudaGraphNodeTypeKernel, "first node");
+  CHECK(cudaGraphNodeGetType(nodes[1], &type));
+  EXPECT(type == cudaGraphNodeTypeMemcpy, "second node");
+  CHECK(cudaGraphDestroy(graph));
+  CHECK(cudaMemPoolDestroy(pool));
+  CHECK(cudaStreamDestroy(stream));
+  // A receipt must not consume an asynchronous error before a real barrier.
+  CHECK(cudaMemcpyAsync(dst, reinterpret_cast<void*>(1), 1, cudaMemcpyDeviceToDevice, nullptr));
+  for (int i = 0; i < 64; ++i)
+    CHECK(cudaMemcpyAsync(dst, src, 1, cudaMemcpyDeviceToDevice, nullptr));
+  EXPECT(cudaDeviceSynchronize() != cudaSuccess, "missing deferred error");
+  CHECK(cudaDeviceSynchronize());
+  CHECK(cudaFree(src));
+  CHECK(cudaFree(dst));
+  return g_failures != 0;
+}
+#endif
+
 int main() {
+#if CUDART_VERSION >= 13000
+  if (std::getenv("RGPU_TEST_WAN")) return wan_test();
+#endif
   int runtime_version = 0, driver_version = 0;
   CHECK(cudaRuntimeGetVersion(&runtime_version));
   CHECK(cudaDriverGetVersion(&driver_version));

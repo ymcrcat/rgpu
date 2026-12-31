@@ -1080,6 +1080,17 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dst, const void* src, size_t n,
   return cuMemcpyHtoD_v2(dst, src, n);
 }
 
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dst, CUdeviceptr src, size_t n,
+                              CUstream stream) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  void *from = nullptr, *to = nullptr;
+  CUresult r = stream_ok_locked(stream);
+  if (r == CUDA_SUCCESS) r = range_locked(src, n, &from);
+  if (r == CUDA_SUCCESS) r = range_locked(dst, n, &to);
+  if (r == CUDA_SUCCESS) std::memmove(to, from, n);
+  return r;
+}
+
 CUresult cuMemcpyDtoH_v2(void* dst, CUdeviceptr src, size_t n) {
   if (!dst) return CUDA_ERROR_INVALID_VALUE;
   std::lock_guard<std::mutex> lk(g_mu);
@@ -1731,6 +1742,21 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec* exec, CUgraph graph,
   }
   *exec = reinterpret_cast<CUgraphExec>(h);
   rgpu_fake::count(rgpu_fake::kGraphExec, 1);
+  return CUDA_SUCCESS;
+}
+
+CUresult cuGraphGetNodes(CUgraph graph, CUgraphNode* nodes, size_t* count) {
+  if (!count || owned(g_graphs, reinterpret_cast<uint64_t>(graph),
+                      CUDA_ERROR_INVALID_VALUE) != CUDA_SUCCESS)
+    return CUDA_ERROR_INVALID_VALUE;
+  *count = nodes && *count < 2 ? *count : 2;
+  if (nodes) std::memcpy(nodes, g_nodes, *count * sizeof(*nodes));
+  return CUDA_SUCCESS;
+}
+
+CUresult cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
+  if (!type || (node != g_nodes[0] && node != g_nodes[1])) return CUDA_ERROR_INVALID_VALUE;
+  *type = node == g_nodes[0] ? CU_GRAPH_NODE_TYPE_KERNEL : CU_GRAPH_NODE_TYPE_MEMCPY;
   return CUDA_SUCCESS;
 }
 

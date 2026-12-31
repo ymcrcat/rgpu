@@ -80,14 +80,49 @@ server ran as separate processes over loopback on one GPU host. Vector
 addition and a single chat completion passed. This test did not measure
 cross-host performance or cover DFlash, Helion or vision.
 
-For Muse, use a low-latency connection. In a cross-host test over a WAN,
-the worker exceeded its 600-second startup deadline. A separate prototype
-completed inference with cached model transfers, pooled allocations and
-batched copies. Those optimizations are outside this launcher.
-
 Runtime support is experimental. Launches with extended attributes, graph allocation nodes with
 peer access descriptors, CUDA 13-only driver calls and cuBLAS 13 are outside
 the supported subset.
+
+### Experimental Muse mode for high latency links
+
+For a single Glimmer worker with one device, one primary context and
+concurrency 1, set `RGPU_MUSE_WAN=1` in the client environment before
+starting the launcher above. Build the server from the same revision.
+Leave this off for general CUDA programs.
+
+- The client stages upload bytes immediately and queues uploads, asynchronous
+  device copies and graph launches in order. It also queues stream and event
+  waits. The GPU still executes those waits, but the host may return early.
+  Errors can surface at the next blocking operation. Blocking device-to-host
+  reads still wait. Set `RGPU_LAZY_SYNC=0` to restore blocking stream and
+  event waits, or `RGPU_BATCH=0` to disable this profile entirely.
+- The client requests node types with the graph's node list. It assumes
+  captures begin and end through the runtime and graphs are immutable.
+  CUDA executes captured graphs on the server. The server can also replay
+  identical device-copy lists against the current contents of GPU memory.
+  The client still controls token sampling and loop termination.
+- Model weights use 1 GiB slabs up to 24 GiB. Temporary pool allocations
+  share a 4 GiB arena, with reuse restricted to the same pool, stream and
+  capture generation. These reservations last until session cleanup and
+  are separate from CUDA pool accounting. Do not rely on trimming, export,
+  custom pool access rules, context switching or host-visible wait timing.
+  Use this only for a workload that fits comfortably in GPU memory.
+
+The client limits outstanding one-way work with cumulative acknowledgements.
+`RGPU_WINDOW_REQUESTS` and `RGPU_WINDOW_BYTES` default to 32768 calls and
+33554432 bytes in this mode. At each half-window the client sends a receipt
+request, then continues submitting work until it reaches the next half-window
+or needs a reply. Limits are checked after each call, so a large upload can
+overshoot the byte target. Set either limit to zero to disable that limit.
+The existing 64 MiB reconnect buffer is separate. Exceeding it can prevent
+recovery from a disconnect. `RGPU_STATS=1` reports receipts, copy-list hits
+and blocking time for frequent calls at exit.
+
+A separate WAN benchmark used a WebSocket tunnel with verified copies of the
+same checkpoint on both hosts to avoid transferring the full weights over
+the link. The launcher does not supply that cache. A slow connection can
+still exceed Muse's 600-second startup deadline.
 
 ## Run the server
 
