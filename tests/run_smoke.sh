@@ -797,6 +797,11 @@ if [[ -x "$BUILD/threadctx_smoke" ]]; then
   wait $RESET_SRV 2>/dev/null
 fi
 
+if [[ ${2:-} == ON ]]; then
+  LD_LIBRARY_PATH="$BUILD" RGPU_SERVER="127.0.0.1:$PORT" \
+    "$BUILD/cudart13_smoke" || rc=1
+fi
+
 # The runtime API path, if it was built. Our libcudart must come first so the
 # loader picks it over any stock one.
 if [[ -x "$BUILD/cudart_smoke" ]]; then

@@ -181,6 +181,19 @@ ANNOTATIONS = {
         "params": {"data": "out_buffer(rgpu::pointer_attr_size(attribute))"},
     },
 
+    # ---- stream-ordered memory pools -------------------------------------
+    "cuMemPoolCreate": {"params": {"poolProps": "pod_in"}},
+    "cuMemPoolSetAccess": {
+        "params": {"map": "in_buffer(rgpu::array_bytes(count, sizeof(CUmemAccessDesc)))"},
+    },
+    "cuMemPoolGetAttribute": {
+        "params": {"value": "out_buffer(rgpu::pool_attr_size(attr))"},
+    },
+    "cuMemPoolSetAttribute": {
+        "params": {"value": "in_buffer(rgpu::pool_attr_size(attr))"},
+    },
+    "cuGraphMemAllocNodeGetParams": {"params": {"params_out": "pod_out"}},
+
     # ---- virtual memory management ---------------------------------------
     # The addresses and handles are the server's and already travel as plain
     # values; what was missing is the small structs four of these take by

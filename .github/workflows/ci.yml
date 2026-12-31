@@ -9,12 +9,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: ./scripts/fetch_cuda13.sh
       - name: Regenerate driver and runtime sources
         run: PLATFORM=linux/amd64 ./codegen/run.sh
       - name: Check generated sources
         run: git diff --exit-code -- client/generated common/generated server/generated tests/generated codegen/runtime_api.json
       - name: Build client and run C++ tests
-        run: PLATFORM=linux/amd64 ./scripts/build_client.sh
+        run: RGPU_CUDA13=ON PLATFORM=linux/amd64 ./scripts/build_client.sh
 
   python:
     runs-on: ubuntu-latest

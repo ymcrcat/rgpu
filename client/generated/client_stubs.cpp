@@ -1295,7 +1295,16 @@ extern "C" CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
 }
 
 extern "C" CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode, CUDA_MEM_ALLOC_NODE_PARAMS *params_out) {
-  return rgpu::unimplemented("cuGraphMemAllocNodeGetParams", "struct-pointer:struct CUDA_MEM_ALLOC_NODE_PARAMS_v1_st");
+  rgpu::Buffer req;
+  req.put<uint64_t>(reinterpret_cast<uint64_t>(hNode));
+  req.put<uint8_t>(params_out ? 1 : 0);
+  rgpu::Buffer rsp;
+  CUresult r_ = rgpu::call(rgpu::API_cuGraphMemAllocNodeGetParams, req, &rsp);
+  if (r_ != CUDA_SUCCESS) return r_;
+  if (params_out) { const uint8_t* b_; size_t n_;
+            if (!rsp.get_sized(&b_, &n_) || n_ != sizeof(*params_out)) return CUDA_ERROR_UNKNOWN;
+            memcpy(params_out, b_, n_); }
+  return r_;
 }
 
 extern "C" CUresult cuGraphMemFreeNodeGetParams(CUgraphNode hNode, CUdeviceptr *dptr_out) {
@@ -2090,7 +2099,16 @@ extern "C" CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int
 }
 
 extern "C" CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
-  return rgpu::unimplemented("cuMemPoolCreate", "struct-pointer:const struct CUmemPoolProps_st");
+  rgpu::Buffer req;
+  req.put<uint8_t>(pool ? 1 : 0);
+  req.put<uint8_t>(poolProps ? 1 : 0);
+  if (poolProps) req.put_bytes(poolProps, sizeof(*poolProps));
+  rgpu::Buffer rsp;
+  CUresult r_ = rgpu::call(rgpu::API_cuMemPoolCreate, req, &rsp);
+  if (r_ != CUDA_SUCCESS) return r_;
+  if (pool) { uint64_t h_; if (!rsp.get(&h_)) return CUDA_ERROR_UNKNOWN;
+            *pool = reinterpret_cast<CUmemoryPool>(h_); }
+  return r_;
 }
 
 extern "C" CUresult cuMemPoolDestroy(CUmemoryPool pool) {
@@ -2115,7 +2133,18 @@ extern "C" CUresult cuMemPoolGetAccess(CUmemAccess_flags *flags, CUmemoryPool me
 }
 
 extern "C" CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
-  return rgpu::unimplemented("cuMemPoolGetAttribute", "void-pointer");
+  rgpu::Buffer req;
+  req.put<uint64_t>(reinterpret_cast<uint64_t>(pool));
+  req.put<CUmemPool_attribute>(attr);
+  req.put<uint8_t>(value ? 1 : 0);
+  req.put<uint64_t>((uint64_t)(rgpu::pool_attr_size(attr)));
+  rgpu::Buffer rsp;
+  CUresult r_ = rgpu::call(rgpu::API_cuMemPoolGetAttribute, req, &rsp);
+  if (r_ != CUDA_SUCCESS) return r_;
+  if (value) { const uint8_t* b_; size_t n_;
+            if (!rsp.get_sized(&b_, &n_)) return CUDA_ERROR_UNKNOWN;
+            memcpy(value, b_, n_); }
+  return r_;
 }
 
 extern "C" CUresult cuMemPoolImportFromShareableHandle(CUmemoryPool *pool_out, void *handle, CUmemAllocationHandleType handleType, unsigned long long flags) {
@@ -2127,11 +2156,27 @@ extern "C" CUresult cuMemPoolImportPointer(CUdeviceptr *ptr_out, CUmemoryPool po
 }
 
 extern "C" CUresult cuMemPoolSetAccess(CUmemoryPool pool, const CUmemAccessDesc *map, size_t count) {
-  return rgpu::unimplemented("cuMemPoolSetAccess", "struct-pointer:const struct CUmemAccessDesc_st");
+  rgpu::Buffer req;
+  req.put<uint64_t>(reinterpret_cast<uint64_t>(pool));
+  req.put<uint8_t>(map ? 1 : 0);
+  if (map) req.put_sized(map, (size_t)(rgpu::array_bytes(count, sizeof(CUmemAccessDesc))));
+  req.put<size_t>(count);
+  rgpu::Buffer rsp;
+  CUresult r_ = rgpu::call(rgpu::API_cuMemPoolSetAccess, req, &rsp);
+  if (r_ != CUDA_SUCCESS) return r_;
+  return r_;
 }
 
 extern "C" CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void *value) {
-  return rgpu::unimplemented("cuMemPoolSetAttribute", "void-pointer");
+  rgpu::Buffer req;
+  req.put<uint64_t>(reinterpret_cast<uint64_t>(pool));
+  req.put<CUmemPool_attribute>(attr);
+  req.put<uint8_t>(value ? 1 : 0);
+  if (value) req.put_sized(value, (size_t)(rgpu::pool_attr_size(attr)));
+  rgpu::Buffer rsp;
+  CUresult r_ = rgpu::call(rgpu::API_cuMemPoolSetAttribute, req, &rsp);
+  if (r_ != CUDA_SUCCESS) return r_;
+  return r_;
 }
 
 extern "C" CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {

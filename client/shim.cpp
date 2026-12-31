@@ -4,6 +4,7 @@
 // discovers entry points, how kernel arguments are sized, and which objects
 // live on the client rather than the server.
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -662,19 +663,24 @@ CUresult cuGetErrorName(CUresult error, const char** pStr) {
 // Reported as the server's driver version, capped at what we were built
 // against, since we cannot forward entry points we do not know about.
 CUresult cuDriverGetVersion(int* driverVersion) {
+#ifdef RGPU_MAX_DRIVER_VERSION
+  constexpr int max_version = RGPU_MAX_DRIVER_VERSION;
+#else
+  constexpr int max_version = CUDA_VERSION;
+#endif
   if (!driverVersion) return CUDA_ERROR_INVALID_VALUE;
-  static int cached = 0;
-  if (cached == 0) {
+  static std::atomic<int> cached{0};
+  int version = cached.load();
+  if (!version) {
     rgpu::Buffer req, rsp;
-    if (rgpu::call(rgpu::API_rgpu_hello, req, &rsp) == CUDA_SUCCESS) {
-      int remote = 0;
-      if (rsp.get(&remote) && remote > 0) {
-        cached = remote < CUDA_VERSION ? remote : CUDA_VERSION;
-      }
-    }
-    if (cached == 0) cached = CUDA_VERSION;
+    CUresult r = rgpu::call(rgpu::API_rgpu_hello, req, &rsp);
+    if (r != CUDA_SUCCESS) return r;
+    int remote = 0;
+    if (!rsp.get(&remote) || remote <= 0) return CUDA_ERROR_UNKNOWN;
+    version = remote < max_version ? remote : max_version;
+    cached.store(version);
   }
-  *driverVersion = cached;
+  *driverVersion = version;
   return CUDA_SUCCESS;
 }
 

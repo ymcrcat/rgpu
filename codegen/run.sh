@@ -41,3 +41,11 @@ run codegen/emit_runtime.py --api codegen/runtime_api.json
 echo
 echo "coverage summary (codegen/report.txt):"
 head -1 codegen/report.txt
+
+# Keep the driver wire protocol pinned to 12.8. Only the runtime ABI changes.
+if [[ -f third_party/cuda13/nvidia/cu13/include/cuda_runtime_api.h ]]; then
+  run codegen/parse.py --header third_party/cuda13/nvidia/cu13/include/cuda_runtime_api.h \
+    --prefix cuda --result-type cudaError_t -o third_party/cuda13/runtime_api.json
+  run codegen/emit_runtime.py --api third_party/cuda13/runtime_api.json \
+    --out client/generated/cudart13_stubs.cpp
+fi

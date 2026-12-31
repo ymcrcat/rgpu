@@ -72,7 +72,7 @@ def main():
     out = os.path.join(a.root, a.out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
+        fh.write("\n".join(lines))
 
     print("wrote %s: %d stubs, %d undeclarable"
           % (a.out, emitted, len(skipped)), file=sys.stderr)

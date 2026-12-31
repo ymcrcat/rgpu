@@ -1085,6 +1085,21 @@ bool dispatch_generated(uint32_t id, Buffer& req, Buffer* rsp,
     *out = r_; return true;
   }
 
+  case rgpu::API_cuGraphMemAllocNodeGetParams: {
+    uint64_t u_hNode{}; if (!req.get(&u_hNode)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUgraphNode v_hNode = reinterpret_cast<CUgraphNode>(u_hNode);
+    uint8_t has_params_out{}; if (!req.get(&has_params_out)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUDA_MEM_ALLOC_NODE_PARAMS v_params_out{};
+    static auto fn_ = reinterpret_cast<decltype(&::cuGraphMemAllocNodeGetParams)>(rgpu::driver_sym("cuGraphMemAllocNodeGetParams"));
+    if (!fn_) { *out = CUDA_ERROR_NOT_SUPPORTED; return true; }
+    CUresult r_ = fn_(v_hNode, has_params_out ? &v_params_out : nullptr);
+    if (v_params_out.accessDescCount) r_ = CUDA_ERROR_NOT_SUPPORTED;
+    v_params_out.accessDescs = nullptr;
+    v_params_out.poolProps.win32SecurityAttributes = nullptr;
+    if (has_params_out) rsp->put_sized(&v_params_out, sizeof(v_params_out));
+    *out = r_; return true;
+  }
+
   case rgpu::API_cuGraphMemFreeNodeGetParams: {
     uint64_t u_hNode{}; if (!req.get(&u_hNode)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
     CUgraphNode v_hNode = reinterpret_cast<CUgraphNode>(u_hNode);
@@ -1761,12 +1776,71 @@ bool dispatch_generated(uint32_t id, Buffer& req, Buffer* rsp,
     *out = r_; return true;
   }
 
+  case rgpu::API_cuMemPoolCreate: {
+    uint8_t has_pool{}; if (!req.get(&has_pool)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUmemoryPool v_pool{};
+    uint8_t has_poolProps{}; if (!req.get(&has_poolProps)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUmemPoolProps v_poolProps{};
+    if (has_poolProps) { const uint8_t* b_; if (!req.get_bytes(sizeof(v_poolProps), &b_)) { *out = CUDA_ERROR_INVALID_VALUE; return true; } memcpy(&v_poolProps, b_, sizeof(v_poolProps)); }
+    if (v_poolProps.win32SecurityAttributes) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    static auto fn_ = reinterpret_cast<decltype(&::cuMemPoolCreate)>(rgpu::driver_sym("cuMemPoolCreate"));
+    if (!fn_) { *out = CUDA_ERROR_NOT_SUPPORTED; return true; }
+    CUresult r_ = fn_(has_pool ? &v_pool : nullptr, has_poolProps ? &v_poolProps : nullptr);
+    if (has_pool) rsp->put<uint64_t>(reinterpret_cast<uint64_t>(v_pool));
+    *out = r_; return true;
+  }
+
   case rgpu::API_cuMemPoolDestroy: {
     uint64_t u_pool{}; if (!req.get(&u_pool)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
     CUmemoryPool v_pool = reinterpret_cast<CUmemoryPool>(u_pool);
     static auto fn_ = reinterpret_cast<decltype(&::cuMemPoolDestroy)>(rgpu::driver_sym("cuMemPoolDestroy"));
     if (!fn_) { *out = CUDA_ERROR_NOT_SUPPORTED; return true; }
     CUresult r_ = fn_(v_pool);
+    *out = r_; return true;
+  }
+
+  case rgpu::API_cuMemPoolGetAttribute: {
+    uint64_t u_pool{}; if (!req.get(&u_pool)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUmemoryPool v_pool = reinterpret_cast<CUmemoryPool>(u_pool);
+    CUmemPool_attribute v_attr{}; if (!req.get(&v_attr)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    uint8_t has_value{}; uint64_t n_value{};
+    if (!req.get(&has_value) || !req.get(&n_value)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    std::vector<uint8_t> b_value;
+    if (has_value && ((size_t)(rgpu::pool_attr_size(v_attr)) != n_value || n_value == 0)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    if (has_value) b_value.resize(n_value);
+    static auto fn_ = reinterpret_cast<decltype(&::cuMemPoolGetAttribute)>(rgpu::driver_sym("cuMemPoolGetAttribute"));
+    if (!fn_) { *out = CUDA_ERROR_NOT_SUPPORTED; return true; }
+    CUresult r_ = fn_(v_pool, v_attr, has_value ? (void *)b_value.data() : nullptr);
+    if (has_value) rsp->put_sized(b_value.data(), b_value.size());
+    *out = r_; return true;
+  }
+
+  case rgpu::API_cuMemPoolSetAccess: {
+    uint64_t u_pool{}; if (!req.get(&u_pool)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUmemoryPool v_pool = reinterpret_cast<CUmemoryPool>(u_pool);
+    uint8_t has_map{}; if (!req.get(&has_map)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    const uint8_t* b_map = nullptr; size_t n_map = 0;
+    if (has_map && !req.get_sized(&b_map, &n_map)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    size_t v_count{}; if (!req.get(&v_count)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    if (has_map && (size_t)(rgpu::array_bytes(v_count, sizeof(CUmemAccessDesc))) != n_map) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    static auto fn_ = reinterpret_cast<decltype(&::cuMemPoolSetAccess)>(rgpu::driver_sym("cuMemPoolSetAccess"));
+    if (!fn_) { *out = CUDA_ERROR_NOT_SUPPORTED; return true; }
+    CUresult r_ = fn_(v_pool, has_map ? (const CUmemAccessDesc *)b_map : nullptr, v_count);
+    *out = r_; return true;
+  }
+
+  case rgpu::API_cuMemPoolSetAttribute: {
+    uint64_t u_pool{}; if (!req.get(&u_pool)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    CUmemoryPool v_pool = reinterpret_cast<CUmemoryPool>(u_pool);
+    CUmemPool_attribute v_attr{}; if (!req.get(&v_attr)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    uint8_t has_value{}; if (!req.get(&has_value)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    const uint8_t* b_value = nullptr; size_t n_value = 0;
+    if (has_value && !req.get_sized(&b_value, &n_value)) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    if (has_value && (size_t)(rgpu::pool_attr_size(v_attr)) != n_value) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    if (!n_value) { *out = CUDA_ERROR_INVALID_VALUE; return true; }
+    static auto fn_ = reinterpret_cast<decltype(&::cuMemPoolSetAttribute)>(rgpu::driver_sym("cuMemPoolSetAttribute"));
+    if (!fn_) { *out = CUDA_ERROR_NOT_SUPPORTED; return true; }
+    CUresult r_ = fn_(v_pool, v_attr, has_value ? (void *)b_value : nullptr);
     *out = r_; return true;
   }
 

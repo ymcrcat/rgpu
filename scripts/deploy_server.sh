@@ -51,6 +51,7 @@ echo "== copying source =="
 # driver. Shipping it to a host of a different architecture breaks the link.
 tar czf - \
   --exclude='__pycache__' --exclude='*.pyc' \
+  --exclude='third_party/cuda13' --exclude='third_party/clang' \
   --exclude='third_party/cudart' --exclude='third_party/nvcc' \
   CMakeLists.txt common server client tests codegen scripts docs README.md \
   third_party \

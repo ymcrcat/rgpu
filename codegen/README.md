@@ -7,6 +7,7 @@ without regenerating it first.
 ## Regenerate
 
 ```bash
+./scripts/fetch_cuda13.sh              # include the CUDA 13.2 runtime stubs
 PLATFORM=linux/amd64 ./codegen/run.sh   # use linux/arm64 on Apple Silicon
 ```
 

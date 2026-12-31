@@ -321,6 +321,17 @@ def emit_server_case(f, plans, meta=None):
         else:
             raise Unmarshalable(m)
 
+    if name == "cuMemPoolCreate":
+        checks.append("  if (v_poolProps.win32SecurityAttributes) return CUDA_ERROR_INVALID_VALUE;")
+    if name == "cuMemPoolSetAttribute":
+        checks.append("  if (!n_value) return CUDA_ERROR_INVALID_VALUE;")
+    if name == "cuGraphMemAllocNodeGetParams":
+        # The descriptor array belongs to the driver. Never expose a server pointer.
+        post[:0] = [
+            "  if (v_params_out.accessDescCount) r_ = CUDA_ERROR_NOT_SUPPORTED;",
+            "  v_params_out.accessDescs = nullptr;",
+            "  v_params_out.poolProps.win32SecurityAttributes = nullptr;",
+        ]
     L += checks
 
     # Resolve on first use rather than linking directly, so an entry point the

@@ -62,7 +62,9 @@ connection. The expected output is `8.0`.
 
 For existing Linux CUDA programs, follow the
 [CUDA shim guide](website/content/docs/cuda-shim.mdx), starting with
-`./scripts/build_client.sh`.
+`./scripts/build_client.sh`. Set `RGPU_CUDA13=ON` for experimental CUDA 13.2
+runtime support alongside CUDA 12.8. Use `./scripts/run_cuda13.sh command ...`
+to preload the CUDA 13 shim for a dynamically linked program.
 
 Neither protocol authenticates or encrypts connections. Keep `rgpu-opserver`
 on its default localhost bind and use SSH. The CUDA server listens on all IPv4

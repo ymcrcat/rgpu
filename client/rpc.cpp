@@ -629,7 +629,9 @@ CUresult call_async(uint32_t api_id, const Buffer& req) {
   g_stats.async_calls++;
   static const size_t flush_bytes = static_cast<size_t>(
       env_int("RGPU_FLUSH_BYTES", static_cast<int>(kQueueFlushBytes)));
-  if (g_queued.size() >= flush_bytes && !flush_locked()) {
+  // A disconnect can surface mid-batch, before the next synchronous call.
+  // Resuming replays unacknowledged frames, including this one, exactly once.
+  if (g_queued.size() >= flush_bytes && !flush_locked() && !reconnect_locked()) {
     return CUDA_ERROR_UNKNOWN;
   }
   // The call has not run yet. CUDA says the same of any asynchronous call.
