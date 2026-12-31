@@ -641,7 +641,7 @@ if [[ -x "$BUILD/expiry_smoke" ]]; then
     done
     local want="allocs=0 retains=0 contexts=0 modules=0 streams=0 events=0"
     want="$want graphs=0 execs=0 cublas=0 cublaslt=0 cudnn=0 captures=0"
-    want="$want libraries=0 vmm=0 vmmranges=0 overreleases=0 stale=0"
+    want="$want libraries=0 pools=0 vmm=0 vmmranges=0 overreleases=0 stale=0"
     local got
     # The call counters at the end of the line count calls, not resources, so
     # they are not part of what has to come back to zero.
@@ -795,6 +795,17 @@ if [[ -x "$BUILD/threadctx_smoke" ]]; then
   # Reaped before going on, so it is gone - port and all - before anything
   # after it starts.
   wait $RESET_SRV 2>/dev/null
+fi
+
+if [[ ${2:-} == ON ]]; then
+  LD_LIBRARY_PATH="$BUILD" RGPU_SERVER="127.0.0.1:$PORT" \
+    "$BUILD/cudart13_smoke" || rc=1
+  wan_out=$(LD_LIBRARY_PATH="$BUILD" RGPU_SERVER="127.0.0.1:$PORT" \
+    RGPU_TEST_WAN=1 RGPU_MUSE_WAN=1 RGPU_STATS=1 RGPU_WINDOW_REQUESTS=32 \
+    RGPU_WINDOW_BYTES=2048 "$BUILD/cudart13_smoke" 2>&1) || rc=1
+  echo "$wan_out"
+  grep -Eq '[1-9][0-9]* window receipts, [1-9][0-9]* copy list replays' <<<"$wan_out" || rc=1
+  if grep -q cuGraphNodeGetType <<<"$wan_out"; then rc=1; fi
 fi
 
 # The runtime API path, if it was built. Our libcudart must come first so the

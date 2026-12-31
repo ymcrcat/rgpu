@@ -9,8 +9,9 @@ Run these commands from the repository root unless a script says otherwise.
 | `build_client.sh` | Fetch missing CUDA headers, regenerate stale sources, build the Linux client shims, and run C++ tests |
 | `build_macos.sh` | Build the driver API shim on macOS; add `--test` for GPU-free tests |
 | `fetch_headers.sh` | Fetch the CUDA headers used by code generation and local builds |
+| `fetch_cuda13.sh` | Install pinned CUDA 13.2 headers and runtime for the optional `RGPU_CUDA13=ON` build |
 | `fetch_cudart.sh` | Fetch a stock CUDA Runtime library for compatibility testing |
-| `install.sh` | Install built client libraries and the `rgpu` launcher |
+| `install.sh` | Install client libraries and the `rgpu` launcher. Use `--cuda13` for the 13.2 runtime and driver shim |
 | `install_agent_skill.sh` | Install the rGPU guidance skill for Claude Code and Codex |
 
 ## GPU server and hardware checks
@@ -28,6 +29,7 @@ Run these commands from the repository root unless a script says otherwise.
 
 | Script | Purpose |
 | --- | --- |
+| `run_cuda13.sh` | Preload the CUDA 13 runtime and driver shims for a command |
 | `run_torch.sh` | Run stock CUDA PyTorch in the Linux client container against an rGPU server |
 
 ## Cloud hosts

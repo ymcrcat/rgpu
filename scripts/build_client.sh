@@ -9,6 +9,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+RGPU_CUDA13=${RGPU_CUDA13:-OFF}
+if [[ $RGPU_CUDA13 == ON ]]; then
+  ./scripts/fetch_cuda13.sh
+fi
+
 IMAGE=rgpu-build
 PLATFORM=${PLATFORM:-linux/arm64}
 
@@ -42,10 +47,10 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build --platform "$PLATFORM" -t "$IMAGE" -f docker/build.Dockerfile docker/
 fi
 
-docker run --rm --platform "$PLATFORM" -v "$PWD:/src" -w /src "$IMAGE" bash -c '
+docker run --rm -e RGPU_CUDA13="$RGPU_CUDA13" --platform "$PLATFORM" -v "$PWD:/src" -w /src "$IMAGE" bash -c '
   set -e
   cmake -S . -B build \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DRGPU_CUDA13="$RGPU_CUDA13" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCUDA_INCLUDE_DIR=/src/third_party/cuda_include
   cmake --build build -j"$(nproc)"
   ctest --test-dir build --output-on-failure

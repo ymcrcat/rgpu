@@ -152,7 +152,7 @@ std::vector<CUcontext> primary_handles(int dev) {
 // the map change it mirrors, so the two never drift.
 
 // The reverse-index slot for a resource map, or -1 for a map no context
-// teardown sweeps: contexts, which are erased by handle, and libraries, which
+// teardown sweeps: contexts, which are erased by handle, and libraries and pools, which
 // belong to no context.
 int ctx_slot(Inventory::Items Inventory::*which) {
   if (which == &Inventory::allocs) return Inventory::kAllocs;
@@ -423,6 +423,22 @@ CUresult w_cuMemAllocAsync(CUdeviceptr* dptr, size_t bytes, CUstream stream) {
   const Stamp st = stamp();
   CUresult r = fn(dptr, bytes, stream);
   if (r == CUDA_SUCCESS && dptr) note(&Inventory::allocs, *dptr, st);
+  return r;
+}
+
+CUresult w_cuMemPoolCreate(CUmemoryPool* pool, const CUmemPoolProps* props) {
+  REAL("cuMemPoolCreate", CUmemoryPool*, const CUmemPoolProps*);
+  CUresult r = fn(pool, props);
+  if (r == CUDA_SUCCESS && pool)
+    note(&Inventory::pools, reinterpret_cast<uint64_t>(*pool), Stamp{});
+  return r;
+}
+
+CUresult w_cuMemPoolDestroy(CUmemoryPool pool) {
+  REAL("cuMemPoolDestroy", CUmemoryPool);
+  CUresult r = fn(pool);
+  if (r == CUDA_SUCCESS)
+    forget(&Inventory::pools, reinterpret_cast<uint64_t>(pool));
   return r;
 }
 
@@ -949,6 +965,8 @@ const NamedFn kWrappedCalls[] = {
     {"cuMemAlloc_v2", reinterpret_cast<void*>(&w_cuMemAlloc_v2)},
     {"cuMemAllocPitch_v2", reinterpret_cast<void*>(&w_cuMemAllocPitch_v2)},
     {"cuMemAllocAsync", reinterpret_cast<void*>(&w_cuMemAllocAsync)},
+    {"cuMemPoolCreate", reinterpret_cast<void*>(&w_cuMemPoolCreate)},
+    {"cuMemPoolDestroy", reinterpret_cast<void*>(&w_cuMemPoolDestroy)},
     {"cuMemAllocFromPoolAsync",
      reinterpret_cast<void*>(&w_cuMemAllocFromPoolAsync)},
     {"cuMemFree_v2", reinterpret_cast<void*>(&w_cuMemFree_v2)},
@@ -1011,6 +1029,10 @@ CUresult destroy_alloc(uint64_t h) {
 CUresult destroy_module(uint64_t h) {
   REAL("cuModuleUnload", CUmodule);
   return fn(reinterpret_cast<CUmodule>(h));
+}
+CUresult destroy_pool(uint64_t h) {
+  REAL("cuMemPoolDestroy", CUmemoryPool);
+  return fn(reinterpret_cast<CUmemoryPool>(h));
 }
 CUresult destroy_library(uint64_t h) {
   REAL("cuLibraryUnload", CUlibrary);
@@ -1221,7 +1243,7 @@ std::string release_inventory(Inventory& inv) {
   // that somehow arrives afterwards is recorded against an empty list rather
   // than freed twice.
   Inventory::Items allocs, contexts, modules, streams, events, graphs, execs;
-  Inventory::Items libraries, vmm_handles;
+  Inventory::Items libraries, pools, vmm_handles;
   Inventory::Sized vmm_maps, vmm_ranges;
   std::unordered_map<uint64_t, Inventory::LibHandle> handles;
   std::unordered_map<int, int> retains;
@@ -1237,6 +1259,7 @@ std::string release_inventory(Inventory& inv) {
     graphs.swap(inv.graphs);
     execs.swap(inv.graph_execs);
     libraries.swap(inv.libraries);
+    pools.swap(inv.pools);
     vmm_handles.swap(inv.vmm_handles);
     vmm_maps.swap(inv.vmm_maps);
     vmm_ranges.swap(inv.vmm_ranges);
@@ -1397,6 +1420,11 @@ std::string release_inventory(Inventory& inv) {
       release_items(allocs, "allocation", destroy_alloc, &current, &failed,
                     &skipped);
 
+  // Pools outlive contexts. Free their allocations before releasing the
+  // backing storage, including any retained by a high release threshold.
+  const unsigned pools_released =
+      release_items(pools, "memory pool", destroy_pool, &current, &failed, &skipped);
+
   // Nothing below runs inside a context, and destroying the one this thread is
   // pointing at would leave it pointing at something that is gone. Contexts
   // are destroyed by handle, with none of them current.
@@ -1437,6 +1465,7 @@ std::string release_inventory(Inventory& inv) {
   }
 
   std::vector<std::string> parts;
+  if (pools_released) parts.push_back(plural(pools_released, "memory pool"));
   if (allocs_released) parts.push_back(plural(allocs_released, "allocation"));
   if (retains_released) {
     parts.push_back(plural(retains_released, "primary-context retain"));

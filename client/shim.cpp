@@ -4,6 +4,7 @@
 // discovers entry points, how kernel arguments are sized, and which objects
 // live on the client rather than the server.
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -218,6 +219,20 @@ void note_missing(const char* symbol, int version) {
 
 namespace rgpu {
 
+static auto& types_mu = *new std::mutex;
+static auto& types = *new std::map<CUgraphNode, CUgraphNodeType>;
+void clear_node_types() {
+  std::lock_guard<std::mutex> lock(types_mu);
+  types.clear();
+}
+bool cached_node_type(CUgraphNode node, CUgraphNodeType* type) {
+  std::lock_guard<std::mutex> lock(types_mu);
+  auto it = types.find(node);
+  if (it == types.end()) return false;
+  *type = it->second;
+  return true;
+}
+
 bool device_attributes(CUdevice dev, const CUdevice_attribute* attrs, size_t n,
                        int* values, bool* answered) {
   Buffer req;
@@ -416,6 +431,8 @@ CUresult cuGraphGetNodes(CUgraph hGraph, CUgraphNode* nodes, size_t* numNodes) {
   req.put<uint64_t>(reinterpret_cast<uint64_t>(hGraph));
   req.put<uint8_t>(nodes ? 1 : 0);
   req.put<uint64_t>(nodes ? static_cast<uint64_t>(*numNodes) : 0);
+  const bool prefetch = nodes && rgpu::muse_wan();
+  if (prefetch) req.put<uint8_t>(1);
   CUresult r = rgpu::call(rgpu::API_rgpu_graph_nodes, req, &rsp);
   if (r != CUDA_SUCCESS) return r;
   uint64_t n = 0;
@@ -425,7 +442,18 @@ CUresult cuGraphGetNodes(CUgraph hGraph, CUgraphNode* nodes, size_t* numNodes) {
     size_t len = 0;
     if (!rsp.get_sized(&bytes, &len)) return CUDA_ERROR_UNKNOWN;
     const size_t room = *numNodes * sizeof(CUgraphNode);
-    std::memcpy(nodes, bytes, len < room ? len : room);
+    if (len) std::memcpy(nodes, bytes, len < room ? len : room);
+    if (prefetch) {
+      std::lock_guard<std::mutex> lock(rgpu::types_mu);
+      rgpu::types.clear();
+      if (rsp.size() > 16 + len) {
+        for (size_t i = 0; i < std::min(len, room) / sizeof(*nodes); ++i) {
+          int32_t type;
+          if (!rsp.get(&type)) return CUDA_ERROR_UNKNOWN;
+          if (type >= 0) rgpu::types[nodes[i]] = static_cast<CUgraphNodeType>(type);
+        }
+      }
+    }
   }
   if (numNodes) *numNodes = static_cast<size_t>(n);
   return CUDA_SUCCESS;
@@ -571,7 +599,7 @@ CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice dev, unsigned int flags) {
 // one, whatever it follows; then a failure of any queued work is reported
 // late, the work may not have finished when this returns, and timing a kernel
 // by the synchronize after it measures nothing. cuCtxSynchronize,
-// cuEventSynchronize and every call that returns data wait in every mode.
+// host readbacks and (outside the explicit Muse profile) event waits block.
 CUresult cuStreamSynchronize(CUstream hStream) {
   const uint64_t stream = reinterpret_cast<uint64_t>(hStream);
   rgpu::Buffer req;
@@ -662,19 +690,24 @@ CUresult cuGetErrorName(CUresult error, const char** pStr) {
 // Reported as the server's driver version, capped at what we were built
 // against, since we cannot forward entry points we do not know about.
 CUresult cuDriverGetVersion(int* driverVersion) {
+#ifdef RGPU_MAX_DRIVER_VERSION
+  constexpr int max_version = RGPU_MAX_DRIVER_VERSION;
+#else
+  constexpr int max_version = CUDA_VERSION;
+#endif
   if (!driverVersion) return CUDA_ERROR_INVALID_VALUE;
-  static int cached = 0;
-  if (cached == 0) {
+  static std::atomic<int> cached{0};
+  int version = cached.load();
+  if (!version) {
     rgpu::Buffer req, rsp;
-    if (rgpu::call(rgpu::API_rgpu_hello, req, &rsp) == CUDA_SUCCESS) {
-      int remote = 0;
-      if (rsp.get(&remote) && remote > 0) {
-        cached = remote < CUDA_VERSION ? remote : CUDA_VERSION;
-      }
-    }
-    if (cached == 0) cached = CUDA_VERSION;
+    CUresult r = rgpu::call(rgpu::API_rgpu_hello, req, &rsp);
+    if (r != CUDA_SUCCESS) return r;
+    int remote = 0;
+    if (!rsp.get(&remote) || remote <= 0) return CUDA_ERROR_UNKNOWN;
+    version = remote < max_version ? remote : max_version;
+    cached.store(version);
   }
-  *driverVersion = cached;
+  *driverVersion = version;
   return CUDA_SUCCESS;
 }
 

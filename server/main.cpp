@@ -153,6 +153,8 @@ CUresult handle_graph_nodes(Buffer& req, Buffer* rsp) {
   if (!req.get(&graph_v) || !req.get(&want_nodes) || !req.get(&capacity)) {
     return CUDA_ERROR_INVALID_VALUE;
   }
+  // Old clients omit the optional type request. Old servers ignore it.
+  const bool types = req.size() == 18 && req.data().back() == 1;
   auto graph = reinterpret_cast<CUgraph>(graph_v);
 
   // The capacity is the client's word, so it is not what gets allocated:
@@ -175,6 +177,13 @@ CUresult handle_graph_nodes(Buffer& req, Buffer* rsp) {
   if (want_nodes) {
     rsp->put_sized(nodes.data(),
                    (n < nodes.size() ? n : nodes.size()) * sizeof(CUgraphNode));
+    if (types) {
+      for (size_t i = 0; i < n && i < nodes.size(); ++i) {
+        CUgraphNodeType type{};
+        const auto status = cuGraphNodeGetType(nodes[i], &type);
+        rsp->put<int32_t>(status == CUDA_SUCCESS ? static_cast<int32_t>(type) : -1);
+      }
+    }
   }
   return CUDA_SUCCESS;
 }
@@ -227,6 +236,7 @@ CUresult handle_device_attrs(Buffer& req, Buffer* rsp) {
 
 bool dispatch_internal(uint32_t id, Buffer& req, Buffer* rsp, CUresult* out) {
   switch (id) {
+    case API_rgpu_checkpoint: *out = CUDA_SUCCESS; return true;
     case API_rgpu_param_layout: *out = handle_param_layout(req, rsp); return true;
     case API_rgpu_launch: *out = handle_launch(req, rsp); return true;
     case API_rgpu_hello: *out = handle_hello(req, rsp); return true;
@@ -254,6 +264,7 @@ bool dispatch_internal(uint32_t id, Buffer& req, Buffer* rsp, CUresult* out) {
 // is only success or failure - so it still surfaces exactly once.
 bool reply_carries_observed_state(uint32_t api_id) {
   switch (api_id) {
+    case API_rgpu_checkpoint:
     case API_rgpu_capture_mode:
     case API_cuCtxSetCurrent:
     case API_cuCtxPushCurrent_v2:
@@ -452,7 +463,41 @@ ClientThread* deferred_home(ClientThreads& threads, uint32_t id, bool make,
 // pointers, modules, descriptors - is still valid, because nothing was ever
 // torn down.
 
+// Kept in the session, like CUDA graphs, across transport reconnects.
+// Only the byte-identical copy list is reusable. Never cache copy results.
+struct CopyLists {
+  struct Entry {
+    uint64_t generation = 0;
+    std::vector<uint64_t> words;
+  };
+  Entry entries[256];
+
+  CUresult run(Buffer& req) {
+    uint64_t generation;
+    uint32_t count;
+    if (!req.get(&generation) || !generation || !req.get(&count) || count > 256)
+      return CUDA_ERROR_INVALID_VALUE;
+    auto& entry = entries[generation % 256];
+    if (count) {
+      const uint8_t* data;
+      if (!req.get_bytes(count * 32, &data)) return CUDA_ERROR_INVALID_VALUE;
+      entry.words.resize(count * 4);
+      std::memcpy(entry.words.data(), data, count * 32);
+      entry.generation = generation;
+    }
+    if (entry.generation != generation) return CUDA_ERROR_INVALID_HANDLE;
+    CUresult first = CUDA_SUCCESS;
+    for (size_t i = 0; i < entry.words.size(); i += 4) {
+      auto* w = &entry.words[i];
+      CUresult r = cuMemcpyDtoDAsync(w[0], w[1], w[2], reinterpret_cast<CUstream>(w[3]));
+      if (first == CUDA_SUCCESS) first = r;
+    }
+    return first;
+  }
+};
+
 struct Session {
+  CopyLists copies;
   std::mutex mu;
   std::condition_variable cv;
   // A connection handed over by a handshake and not yet taken up by the
@@ -726,7 +771,10 @@ void serve(int fd, const std::shared_ptr<Session>& session, uint64_t key) {
       // this thread's stack. See server/client_threads.h.
       threads.caller = thread;
       try {
-        handled =
+        if (h.api_id == API_rgpu_copy_list) {
+          result = session->copies.run(req);
+          handled = true;
+        } else handled =
             dispatch_internal(h.api_id, req, &rsp, &result) ||
             (dispatch_cublas && dispatch_cublas(h.api_id, req, &rsp, &result)) ||
             (dispatch_cublaslt &&

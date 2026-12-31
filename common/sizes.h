@@ -12,6 +12,24 @@
 
 namespace rgpu {
 
+// Only attributes with a known width may cross the wire.
+inline size_t pool_attr_size(unsigned int attr) {
+  switch (attr) {
+    case CU_MEMPOOL_ATTR_REUSE_FOLLOW_EVENT_DEPENDENCIES:
+    case CU_MEMPOOL_ATTR_REUSE_ALLOW_OPPORTUNISTIC:
+    case CU_MEMPOOL_ATTR_REUSE_ALLOW_INTERNAL_DEPENDENCIES:
+      return sizeof(int);
+    case CU_MEMPOOL_ATTR_RELEASE_THRESHOLD:
+    case CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT:
+    case CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH:
+    case CU_MEMPOOL_ATTR_USED_MEM_CURRENT:
+    case CU_MEMPOOL_ATTR_USED_MEM_HIGH:
+      return sizeof(cuuint64_t);
+    default:
+      return 0;
+  }
+}
+
 // The size of the value cuPointerGetAttribute writes for an attribute.
 inline size_t pointer_attr_size(unsigned int attribute) {
   switch (attribute) {

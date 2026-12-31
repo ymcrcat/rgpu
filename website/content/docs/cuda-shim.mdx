@@ -20,6 +20,110 @@ those are available when you want to run only an individual preparation step.
 
 The driver shim is `build/libcuda.so.1`. GPU-free tests exercise client serialization and server dispatch against a fake CUDA driver. They cannot establish support for every real GPU workload.
 
+## Add the CUDA 13.2 runtime
+
+On Linux x86-64, set `RGPU_CUDA13=ON` to build both runtimes. The default
+build still targets CUDA 12.8. The driver transport and server use the
+12.8 declarations in both builds, so keep the 12.8 headers installed.
+For a Docker build, run `RGPU_CUDA13=ON PLATFORM=linux/amd64 ./scripts/build_client.sh`.
+For a native build with a C++17 compiler, CMake and Python with pip:
+
+```sh
+./scripts/fetch_headers.sh
+./scripts/fetch_cuda13.sh
+cmake -S . -B build -DRGPU_CUDA13=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
+
+The optional target compiles against NVIDIA's 13.2 headers and exports
+`libcudart.so.13` with the CUDA 13 device properties layout and symbol
+versions. The smoke test links against NVIDIA's runtime, then runs against
+the shim and fake driver. It checks kernel argument packing, a memory pool,
+pitched copies and device properties. The fake driver does no GPU computation.
+
+Use a GPU host with a driver supporting CUDA 13.2 and build the server from
+the same revision. Follow the firewall and SSH steps below before running
+the client. For example, with the Muse CUDA wheel installed and a local
+Glimmer checkpoint with its adjacent `aoti_cuda_blob.ptd`:
+
+```sh
+RGPU_SERVER=127.0.0.1:9713 ./scripts/run_cuda13.sh muse-inference serve \
+  --host 127.0.0.1 --port 18386 --model "$MODEL_PATH" \
+  --context 2048 --concurrency 1 --no-dflash --no-helion-kernels
+```
+
+To check the worker libraries without a GPU or checkpoint, run
+`./scripts/run_cuda13.sh python tests/muse_cuda13.py --fake`. Omit
+`--fake` to check a connected GPU. To install a standalone launcher, use
+`./scripts/install.sh --cuda13 --prefix "$HOME/rgpu13"`.
+
+The launcher preloads both shims into the native worker, which otherwise
+loads its bundled CUDA runtime. Only use it with CUDA 13 programs. Keep
+the CUDA 12 preload command below for CUDA 12 binaries. Do not symlink
+the two runtimes together.
+
+With CUDA 13.2 nvcc available, compile a small compute check and run it
+through the same tunnel. The check compares all 1024 sums against the CPU.
+
+```sh
+nvcc -arch=sm_80 -cudart shared tests/hw/cuda13_check.cu -o build/cuda13_check
+./scripts/run_cuda13.sh build/cuda13_check
+```
+
+For a running fake server only, add `--fake` to the second command. That
+mode checks the arguments of an nvcc-generated launch without doing math.
+
+The command above was tested with Muse 0.1.0rc8, Glimmer 1.5 30B
+`cuda-int4-text`, and an NVIDIA A40 with driver 595.112.13. The client and
+server ran as separate processes over loopback on one GPU host. Vector
+addition and a single chat completion passed. This test did not measure
+cross-host performance or cover DFlash, Helion or vision.
+
+Runtime support is experimental. Launches with extended attributes, graph allocation nodes with
+peer access descriptors, CUDA 13-only driver calls and cuBLAS 13 are outside
+the supported subset.
+
+### Experimental Muse mode for high latency links
+
+For a single Glimmer worker with one device, one primary context and
+concurrency 1, set `RGPU_MUSE_WAN=1` in the client environment before
+starting the launcher above. Build the server from the same revision.
+Leave this off for general CUDA programs.
+
+- The client stages upload bytes immediately and queues uploads, asynchronous
+  device copies and graph launches in order. It also queues stream and event
+  waits. The GPU still executes those waits, but the host may return early.
+  Errors can surface at the next blocking operation. Blocking device-to-host
+  reads still wait. Set `RGPU_LAZY_SYNC=0` to restore blocking stream and
+  event waits, or `RGPU_BATCH=0` to disable this profile entirely.
+- The client requests node types with the graph's node list. It assumes
+  captures begin and end through the runtime and graphs are immutable.
+  CUDA executes captured graphs on the server. The server can also replay
+  identical device-copy lists against the current contents of GPU memory.
+  The client still controls token sampling and loop termination.
+- Model weights use 1 GiB slabs up to 24 GiB. Temporary pool allocations
+  share a 4 GiB arena, with reuse restricted to the same pool, stream and
+  capture generation. These reservations last until session cleanup and
+  are separate from CUDA pool accounting. Do not rely on trimming, export,
+  custom pool access rules, context switching or host-visible wait timing.
+  Use this only for a workload that fits comfortably in GPU memory.
+
+The client limits outstanding one-way work with cumulative acknowledgements.
+`RGPU_WINDOW_REQUESTS` and `RGPU_WINDOW_BYTES` default to 32768 calls and
+33554432 bytes in this mode. At each half-window the client sends a receipt
+request, then continues submitting work until it reaches the next half-window
+or needs a reply. Limits are checked after each call, so a large upload can
+overshoot the byte target. Set either limit to zero to disable that limit.
+The existing 64 MiB reconnect buffer is separate. Exceeding it can prevent
+recovery from a disconnect. `RGPU_STATS=1` reports receipts, copy-list hits
+and blocking time for frequent calls at exit.
+
+A separate WAN benchmark used a WebSocket tunnel with verified copies of the
+same checkpoint on both hosts to avoid transferring the full weights over
+the link. The launcher does not supply that cache. A slow connection can
+still exceed Muse's 600-second startup deadline.
+
 ## Run the server
 
 On a GPU host with the NVIDIA driver and CUDA toolkit:
@@ -76,11 +180,11 @@ The program has to meet four conditions:
 - **It must load the CUDA runtime as a shared library.** `nvcc` links the runtime
   statically by default, and the static runtime cannot run on a remote driver.
   Build with `nvcc -cudart shared`.
-- **It must be built against CUDA 12.** The stand-ins are `libcudart.so.12`,
-  `libcublas.so.12` and `libcudnn.so.9`.
+- **Match the runtime ABI.** Use `libcudart.so.12` or the optional
+  `libcudart.so.13`. The math shims target `libcublas.so.12` and `libcudnn.so.9`.
 - **It must use only shimmed libraries.** cuFFT, cuSPARSE, cuRAND and NCCL
   have no stand-ins and have not been tried.
-- **It must use only the calls PyTorch and llama.cpp make.** The cuBLAS stand-ins forward
+- **Check API coverage.** The cuBLAS stand-ins forward
   the GEMM calls (`cublasSgemm`, `cublasGemmEx`, `cublasLtMatmul` and their
   setup), and the cuDNN stand-in forwards the backend graph API and batch
   normalisation. Any other call returns `NOT_SUPPORTED` and logs its name.

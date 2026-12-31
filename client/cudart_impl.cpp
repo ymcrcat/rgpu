@@ -26,6 +26,15 @@
 #include <cuda_runtime_api.h>
 
 #include "client/rpc.h"
+#include "client/muse_arena.h"
+
+#if CUDART_VERSION >= 13000
+static_assert(CUDART_VERSION == 13020, "Expected CUDA 13.2 headers");
+// The shared driver shim still exports the 12.8 capture ABI.
+extern "C" CUresult cuStreamGetCaptureInfo_v2(
+    CUstream, CUstreamCaptureStatus*, cuuint64_t*, CUgraph*,
+    const CUgraphNode**, size_t*);
+#endif
 
 namespace {
 
@@ -470,6 +479,17 @@ struct PropField {
 #define RGPU_SIZE(attr, field) \
   {CU_DEVICE_ATTRIBUTE_##attr, offsetof(cudaDeviceProp, field), true}
 const PropField kPropFields[] = {
+#if CUDART_VERSION < 13000
+    // CUDA 13 removed these members and changed the offsets of later fields.
+    RGPU_INT(CLOCK_RATE, clockRate),
+    RGPU_INT(GPU_OVERLAP, deviceOverlap),
+    RGPU_INT(KERNEL_EXEC_TIMEOUT, kernelExecTimeoutEnabled),
+    RGPU_INT(COMPUTE_MODE, computeMode),
+    RGPU_INT(MAXIMUM_TEXTURE1D_LINEAR_WIDTH, maxTexture1DLinear),
+    RGPU_INT(MEMORY_CLOCK_RATE, memoryClockRate),
+    RGPU_INT(SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO,
+             singleToDoublePrecisionPerfRatio),
+#endif
     RGPU_SIZE(MAX_SHARED_MEMORY_PER_BLOCK, sharedMemPerBlock),
     RGPU_INT(MAX_REGISTERS_PER_BLOCK, regsPerBlock),
     RGPU_INT(WARP_SIZE, warpSize),
@@ -481,21 +501,16 @@ const PropField kPropFields[] = {
     RGPU_INT(MAX_GRID_DIM_X, maxGridSize[0]),
     RGPU_INT(MAX_GRID_DIM_Y, maxGridSize[1]),
     RGPU_INT(MAX_GRID_DIM_Z, maxGridSize[2]),
-    RGPU_INT(CLOCK_RATE, clockRate),
     RGPU_SIZE(TOTAL_CONSTANT_MEMORY, totalConstMem),
     RGPU_INT(COMPUTE_CAPABILITY_MAJOR, major),
     RGPU_INT(COMPUTE_CAPABILITY_MINOR, minor),
     RGPU_SIZE(TEXTURE_ALIGNMENT, textureAlignment),
     RGPU_SIZE(TEXTURE_PITCH_ALIGNMENT, texturePitchAlignment),
-    RGPU_INT(GPU_OVERLAP, deviceOverlap),
     RGPU_INT(MULTIPROCESSOR_COUNT, multiProcessorCount),
-    RGPU_INT(KERNEL_EXEC_TIMEOUT, kernelExecTimeoutEnabled),
     RGPU_INT(INTEGRATED, integrated),
     RGPU_INT(CAN_MAP_HOST_MEMORY, canMapHostMemory),
-    RGPU_INT(COMPUTE_MODE, computeMode),
     RGPU_INT(MAXIMUM_TEXTURE1D_WIDTH, maxTexture1D),
     RGPU_INT(MAXIMUM_TEXTURE1D_MIPMAPPED_WIDTH, maxTexture1DMipmap),
-    RGPU_INT(MAXIMUM_TEXTURE1D_LINEAR_WIDTH, maxTexture1DLinear),
     RGPU_INT(MAXIMUM_TEXTURE2D_WIDTH, maxTexture2D[0]),
     RGPU_INT(MAXIMUM_TEXTURE2D_HEIGHT, maxTexture2D[1]),
     RGPU_INT(MAXIMUM_TEXTURE2D_MIPMAPPED_WIDTH, maxTexture2DMipmap[0]),
@@ -542,7 +557,6 @@ const PropField kPropFields[] = {
     RGPU_INT(TCC_DRIVER, tccDriver),
     RGPU_INT(ASYNC_ENGINE_COUNT, asyncEngineCount),
     RGPU_INT(UNIFIED_ADDRESSING, unifiedAddressing),
-    RGPU_INT(MEMORY_CLOCK_RATE, memoryClockRate),
     RGPU_INT(GLOBAL_MEMORY_BUS_WIDTH, memoryBusWidth),
     RGPU_INT(L2_CACHE_SIZE, l2CacheSize),
     RGPU_INT(MAX_PERSISTING_L2_CACHE_SIZE, persistingL2CacheMaxSize),
@@ -555,8 +569,6 @@ const PropField kPropFields[] = {
     RGPU_INT(MANAGED_MEMORY, managedMemory),
     RGPU_INT(MULTI_GPU_BOARD, isMultiGpuBoard),
     RGPU_INT(MULTI_GPU_BOARD_GROUP_ID, multiGpuBoardGroupID),
-    RGPU_INT(SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO,
-             singleToDoublePrecisionPerfRatio),
     RGPU_INT(COMPUTE_PREEMPTION_SUPPORTED, computePreemptionSupported),
     RGPU_INT(COOPERATIVE_LAUNCH, cooperativeLaunch),
     RGPU_SIZE(MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, sharedMemPerBlockOptin),
@@ -581,7 +593,7 @@ const PropField kPropFields[] = {
 auto& g_props_mu = *new std::mutex();
 auto& g_props = *new std::map<int, cudaDeviceProp>();
 
-cudaError_t cudaGetDeviceProperties_v2(cudaDeviceProp* prop, int device) {
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int device) {
   if (!prop) return record(cudaErrorInvalidValue);
   {
     std::lock_guard<std::mutex> lk(g_props_mu);
@@ -658,6 +670,10 @@ cudaError_t cudaDeviceReset(void) {
     }
   }
   g_primary.clear();
+  if (rgpu::muse_wan()) {
+    rgpu::muse_arena().reset();
+    rgpu::clear_node_types();
+  }
   // Every thread's selection named a context just released, not only this
   // thread's.
   g_ctx_gen.fetch_add(1, std::memory_order_relaxed);
@@ -681,7 +697,8 @@ cudaError_t cudaMalloc(void** devPtr, size_t size) {
   CUdeviceptr d = 0;
   // The driver rejects a zero-byte allocation; the runtime returns a pointer
   // that can be freed, so ask for one byte.
-  r = cuMemAlloc(&d, size ? size : 1);
+  if (rgpu::muse_wan() && t_device == 0) d = rgpu::muse_arena().weight(size);
+  if (!d) r = cuMemAlloc(&d, size ? size : 1);
   if (r != CUDA_SUCCESS) return record_cu(r);
   note_alloc(d, size ? size : 1);
   *devPtr = reinterpret_cast<void*>(d);
@@ -693,6 +710,10 @@ cudaError_t cudaFree(void* devPtr) {
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
   auto d = reinterpret_cast<CUdeviceptr>(devPtr);
+  if (rgpu::muse_wan() && rgpu::muse_arena().release(d, 0, false)) {
+    forget_alloc(d);
+    return cudaSuccess;
+  }
   r = cuMemFree(d);
   if (r == CUDA_SUCCESS) forget_alloc(d);
   return record_cu(r);
@@ -878,6 +899,10 @@ cudaError_t cudaSetDeviceFlags(unsigned int flags) {
 cudaError_t cudaStreamIsCapturing(cudaStream_t stream,
                                   enum cudaStreamCaptureStatus* pStatus) {
   if (!pStatus) return record(cudaErrorInvalidValue);
+  if (rgpu::muse_wan() && !rgpu::muse_arena().capturing()) {
+    *pStatus = cudaStreamCaptureStatusNone;
+    return cudaSuccess;
+  }
   CUstreamCaptureStatus st = CU_STREAM_CAPTURE_STATUS_NONE;
   CUresult r = cuStreamIsCapturing(reinterpret_cast<CUstream>(stream), &st);
   // The enumerations line up value for value.
@@ -920,6 +945,11 @@ cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t stream) {
 cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t stream) {
   if (!devPtr) return cudaSuccess;
   auto d = reinterpret_cast<CUdeviceptr>(devPtr);
+  if (rgpu::muse_wan() &&
+      rgpu::muse_arena().release(d, reinterpret_cast<uint64_t>(stream), true)) {
+    forget_alloc(d);
+    return cudaSuccess;
+  }
   CUresult r = cuMemFreeAsync(d, reinterpret_cast<CUstream>(stream));
   if (r == CUDA_SUCCESS) forget_alloc(d);
   return record_cu(r);
@@ -1198,9 +1228,11 @@ cudaError_t cudaStreamBeginCapture(cudaStream_t stream,
                                    cudaStreamCaptureMode mode) {
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
-  return record_cu(cuStreamBeginCapture_v2(
+  r = cuStreamBeginCapture_v2(
       reinterpret_cast<CUstream>(stream),
-      static_cast<CUstreamCaptureMode>(mode)));
+      static_cast<CUstreamCaptureMode>(mode));
+  if (r == CUDA_SUCCESS && rgpu::muse_wan()) rgpu::muse_arena().set_capture(true);
+  return record_cu(r);
 }
 
 cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* pGraph) {
@@ -1208,6 +1240,7 @@ cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t* pGraph) {
   if (r != CUDA_SUCCESS) return record_cu(r);
   CUgraph g = nullptr;
   r = cuStreamEndCapture(reinterpret_cast<CUstream>(stream), &g);
+  if (rgpu::muse_wan()) rgpu::muse_arena().set_capture(false);
   if (r == CUDA_SUCCESS && pGraph) *pGraph = reinterpret_cast<cudaGraph_t>(g);
   return record_cu(r);
 }
@@ -1241,6 +1274,16 @@ cudaError_t cudaStreamGetCaptureInfo_v2(
   if (numDependencies_out) *numDependencies_out = ndeps;
   return record(cudaSuccess);
 }
+
+#if CUDART_VERSION >= 13000
+cudaError_t cudaStreamGetCaptureInfo(
+    cudaStream_t stream, cudaStreamCaptureStatus* status, unsigned long long* id,
+    cudaGraph_t* graph, const cudaGraphNode_t** deps,
+    const cudaGraphEdgeData** edges, size_t* count) {
+  if (edges) return record(cudaErrorNotSupported);
+  return cudaStreamGetCaptureInfo_v2(stream, status, id, graph, deps, count);
+}
+#endif
 
 cudaError_t cudaGraphInstantiate(cudaGraphExec_t* pGraphExec, cudaGraph_t graph,
                                  unsigned long long flags) {
@@ -1286,6 +1329,7 @@ cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t* nodes,
 cudaError_t cudaGraphDestroy(cudaGraph_t graph) {
   CUresult r = ensure_context();
   if (r != CUDA_SUCCESS) return record_cu(r);
+  if (rgpu::muse_wan()) rgpu::clear_node_types();
   return record_cu(cuGraphDestroy(reinterpret_cast<CUgraph>(graph)));
 }
 
@@ -1294,6 +1338,148 @@ cudaError_t cudaGraphExecDestroy(cudaGraphExec_t graphExec) {
   if (r != CUDA_SUCCESS) return record_cu(r);
   return record_cu(
       cuGraphExecDestroy(reinterpret_cast<CUgraphExec>(graphExec)));
+}
+
+// CUDA 13 nvcc caches an opaque kernel token at the launch site. The registered
+// host stub is already a process-local token, resolved lazily on first launch.
+#if CUDART_VERSION >= 13000
+cudaError_t cudaGetKernel(cudaKernel_t* out, const void* entry) {
+  if (!out || !entry) return record(cudaErrorInvalidValue);
+  std::lock_guard<std::mutex> lock(g_reg_mu);
+  if (!g_kernels.count(entry)) return record(cudaErrorInvalidDeviceFunction);
+  *out = reinterpret_cast<cudaKernel_t>(const_cast<void*>(entry));
+  return cudaSuccess;
+}
+
+cudaError_t __cudaGetKernel(cudaKernel_t* out, const void* entry) {
+  return cudaGetKernel(out, entry);
+}
+
+cudaError_t __cudaLaunchKernel(cudaKernel_t kernel, dim3 grid, dim3 block,
+                               void** args, size_t shared, cudaStream_t stream) {
+  return cudaLaunchKernel(kernel, grid, block, args, shared, stream);
+}
+#endif
+
+cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t* config,
+                                const void* func, void** args) {
+  if (!config) return record(cudaErrorInvalidValue);
+  // A cluster or cooperative launch cannot be downgraded to a normal launch.
+  if (config->numAttrs) return record(cudaErrorNotSupported);
+  return cudaLaunchKernel(func, config->gridDim, config->blockDim, args,
+                          config->dynamicSmemBytes, config->stream);
+}
+
+cudaError_t cudaStreamGetDevice(cudaStream_t stream, int* device) {
+  CUresult r = ensure_context();
+  if (r != CUDA_SUCCESS) return record_cu(r);
+  return record_cu(cuStreamGetDevice(stream, device));
+}
+
+cudaError_t cudaDeviceCanAccessPeer(int* result, int device, int peer) {
+  return record_cu(cuDeviceCanAccessPeer(result, device, peer));
+}
+
+cudaError_t cudaDeviceGraphMemTrim(int device) {
+  return record_cu(cuDeviceGraphMemTrim(device));
+}
+
+cudaError_t cudaMemcpy2DAsync(void* dst, size_t dpitch, const void* src,
+                              size_t spitch, size_t width, size_t height,
+                              cudaMemcpyKind kind, cudaStream_t stream) {
+  if (!width || !height) return cudaSuccess;
+  if (!dst || !src || width > dpitch || width > spitch ||
+      height - 1 > (SIZE_MAX - width) / dpitch ||
+      height - 1 > (SIZE_MAX - width) / spitch)
+    return record(cudaErrorInvalidValue);
+  if (width == dpitch && width == spitch)
+    return cudaMemcpyAsync(dst, src, width * height, kind, stream);
+  for (size_t i = 0; i < height; ++i) {
+    cudaError_t e = cudaMemcpyAsync(static_cast<char*>(dst) + i * dpitch,
+                                    static_cast<const char*>(src) + i * spitch,
+                                    width, kind, stream);
+    if (e != cudaSuccess) return e;
+  }
+  return cudaSuccess;
+}
+
+cudaError_t cudaMemPoolCreate(cudaMemPool_t* pool, const cudaMemPoolProps* props) {
+  if (!pool || !props || props->win32SecurityAttributes)
+    return record(cudaErrorInvalidValue);
+  CUresult r = ensure_context();
+  if (r != CUDA_SUCCESS) return record_cu(r);
+  CUmemPoolProps driver{};
+  static_assert(sizeof(driver) == sizeof(*props));
+  std::memcpy(&driver, props, sizeof(driver));
+  return record_cu(cuMemPoolCreate(pool, &driver));
+}
+
+cudaError_t cudaMemPoolDestroy(cudaMemPool_t pool) {
+  return record_cu(cuMemPoolDestroy(pool));
+}
+
+cudaError_t cudaMemPoolTrimTo(cudaMemPool_t pool, size_t bytes) {
+  return record_cu(cuMemPoolTrimTo(pool, bytes));
+}
+
+cudaError_t cudaMemPoolSetAttribute(cudaMemPool_t pool, cudaMemPoolAttr attr,
+                                    void* value) {
+  return record_cu(cuMemPoolSetAttribute(pool, static_cast<CUmemPool_attribute>(attr), value));
+}
+
+cudaError_t cudaMemPoolGetAttribute(cudaMemPool_t pool, cudaMemPoolAttr attr,
+                                    void* value) {
+  return record_cu(cuMemPoolGetAttribute(pool, static_cast<CUmemPool_attribute>(attr), value));
+}
+
+cudaError_t cudaMemPoolSetAccess(cudaMemPool_t pool, const cudaMemAccessDesc* desc,
+                                 size_t count) {
+  static_assert(sizeof(cudaMemAccessDesc) == sizeof(CUmemAccessDesc));
+  return record_cu(cuMemPoolSetAccess(pool, reinterpret_cast<const CUmemAccessDesc*>(desc),
+                                      count));
+}
+
+cudaError_t cudaMallocFromPoolAsync(void** ptr, size_t size, cudaMemPool_t pool,
+                                    cudaStream_t stream) {
+  if (!ptr) return record(cudaErrorInvalidValue);
+  CUresult r = ensure_context();
+  if (r != CUDA_SUCCESS) return record_cu(r);
+  CUdeviceptr d = 0;
+  if (rgpu::muse_wan() && t_device == 0)
+    d = rgpu::muse_arena().take(size, reinterpret_cast<uint64_t>(pool),
+                                reinterpret_cast<uint64_t>(stream));
+  if (!d) r = cuMemAllocFromPoolAsync(&d, size ? size : 1, pool, stream);
+  if (r != CUDA_SUCCESS) return record_cu(r);
+  note_alloc(d, size ? size : 1);
+  *ptr = reinterpret_cast<void*>(d);
+  return cudaSuccess;
+}
+
+cudaError_t cudaGraphNodeGetType(cudaGraphNode_t node, cudaGraphNodeType* type) {
+  if (!type) return record(cudaErrorInvalidValue);
+  CUgraphNodeType t;
+  CUresult r = rgpu::muse_wan() && rgpu::cached_node_type(node, &t)
+                   ? CUDA_SUCCESS : cuGraphNodeGetType(node, &t);
+  if (r == CUDA_SUCCESS) *type = static_cast<cudaGraphNodeType>(t);
+  return record_cu(r);
+}
+
+cudaError_t cudaGraphMemFreeNodeGetParams(cudaGraphNode_t node, void* out) {
+  if (!out) return record(cudaErrorInvalidValue);
+  CUdeviceptr ptr;
+  CUresult r = cuGraphMemFreeNodeGetParams(node, &ptr);
+  if (r == CUDA_SUCCESS) *static_cast<void**>(out) = reinterpret_cast<void*>(ptr);
+  return record_cu(r);
+}
+
+cudaError_t cudaGraphMemAllocNodeGetParams(cudaGraphNode_t node,
+                                           cudaMemAllocNodeParams* out) {
+  if (!out) return record(cudaErrorInvalidValue);
+  CUDA_MEM_ALLOC_NODE_PARAMS params{};
+  CUresult r = cuGraphMemAllocNodeGetParams(node, &params);
+  static_assert(sizeof(params) == sizeof(*out));
+  if (r == CUDA_SUCCESS) std::memcpy(out, &params, sizeof(params));
+  return record_cu(r);
 }
 
 }  // extern "C"

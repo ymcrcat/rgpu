@@ -1577,4 +1577,3 @@ extern "C" __attribute__((weak)) cudaError_t cudaWaitExternalSemaphoresAsync_v2(
   rgpu::unimplemented_rt("cudaWaitExternalSemaphoresAsync_v2");
   return cudaErrorNotSupported;
 }
-

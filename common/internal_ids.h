@@ -45,6 +45,10 @@ enum InternalId : uint32_t {
   // Reply: for each, a uint8_t saying whether the driver answered, and the
   // value.
   API_rgpu_device_attrs = kInternalBase + 8,
+  // A cumulative receipt for one-way calls. Never consumes deferred errors.
+  API_rgpu_checkpoint = kInternalBase + 9,
+  // Define and execute, or replay, a bounded list of device copies.
+  API_rgpu_copy_list = kInternalBase + 10,
 };
 
 // api_name() is generated from cuda.h and so knows only CUDA's own ids;
@@ -61,6 +65,8 @@ inline const char* call_name(uint32_t id) {
     case API_rgpu_capture_mode: return "rgpu_capture_mode";
     case API_rgpu_thread_gone: return "rgpu_thread_gone";
     case API_rgpu_device_attrs: return "rgpu_device_attrs";
+    case API_rgpu_checkpoint: return "rgpu_checkpoint";
+    case API_rgpu_copy_list: return "rgpu_copy_list";
     default: return api_name(id);
   }
 }

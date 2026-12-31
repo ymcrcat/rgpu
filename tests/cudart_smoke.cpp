@@ -11,6 +11,7 @@
 //   LD_LIBRARY_PATH=third_party/cudart:build ./cudart_smoke
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -19,6 +20,10 @@
 // The hidden entry points nvcc emits calls to, which are how a host function
 // comes to stand for a kernel. Declared here because no header does.
 extern "C" {
+#if CUDART_VERSION >= 13000
+cudaError_t __cudaGetKernel(cudaKernel_t*, const void*);
+cudaError_t __cudaLaunchKernel(cudaKernel_t, dim3, dim3, void**, size_t, cudaStream_t);
+#endif
 void** __cudaRegisterFatBinary(void* fatCubin);
 void __cudaRegisterFatBinaryEnd(void** fatCubinHandle);
 void __cudaUnregisterFatBinary(void** fatCubinHandle);
@@ -48,12 +53,79 @@ static int g_failures = 0;
     }                                                                      \
   } while (0)
 
+#if CUDART_VERSION >= 13000
+static int wan_test() {
+  void *src = nullptr, *dst = nullptr;
+  CHECK(cudaMalloc(&src, 512));
+  CHECK(cudaMalloc(&dst, 512));
+  for (int pass = 1; pass <= 3; ++pass) {
+    unsigned char input[512], output[512]{};
+    std::memset(input, pass, sizeof(input));
+    CHECK(cudaMemcpy(src, input, sizeof(input), cudaMemcpyHostToDevice));
+    for (int i = 0; i < 512; ++i)
+      CHECK(cudaMemcpyAsync(static_cast<char*>(dst) + i, static_cast<char*>(src) + i,
+                            1, cudaMemcpyDeviceToDevice, nullptr));
+    CHECK(cudaMemcpy(output, dst, sizeof(output), cudaMemcpyDeviceToHost));
+    EXPECT(!std::memcmp(input, output, sizeof(input)), "replay must copy new data");
+  }
+  cudaStream_t stream{};
+  CHECK(cudaStreamCreate(&stream));
+  cudaMemPoolProps props{};
+  props.allocType = cudaMemAllocationTypePinned;
+  props.location.type = cudaMemLocationTypeDevice;
+  cudaMemPool_t pool{};
+  CHECK(cudaMemPoolCreate(&pool, &props));
+  void *a = nullptr, *b = nullptr, *c = nullptr;
+  CHECK(cudaMallocFromPoolAsync(&a, 512, pool, stream));
+  CHECK(cudaFreeAsync(a, stream));
+  CHECK(cudaMallocFromPoolAsync(&b, 512, pool, nullptr));
+  CHECK(cudaMallocFromPoolAsync(&c, 512, pool, stream));
+  EXPECT(b != a && c == a, "same-stream reuse only");
+  CHECK(cudaFreeAsync(b, nullptr));
+  CHECK(cudaFreeAsync(c, stream));
+  cudaGraph_t graph{};
+  CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  CHECK(cudaMallocFromPoolAsync(&c, 512, pool, stream));
+  EXPECT(c != a, "capture must not reuse eager storage");
+  CHECK(cudaFreeAsync(c, stream));
+  CHECK(cudaStreamEndCapture(stream, &graph));
+  size_t n = 2;
+  cudaGraphNode_t nodes[2]{};
+  CHECK(cudaGraphGetNodes(graph, nodes, &n));
+  EXPECT(n == 2, "fake graph size");
+  cudaGraphNodeType type{};
+  CHECK(cudaGraphNodeGetType(nodes[0], &type));
+  EXPECT(type == cudaGraphNodeTypeKernel, "first node");
+  CHECK(cudaGraphNodeGetType(nodes[1], &type));
+  EXPECT(type == cudaGraphNodeTypeMemcpy, "second node");
+  CHECK(cudaGraphDestroy(graph));
+  CHECK(cudaMemPoolDestroy(pool));
+  CHECK(cudaStreamDestroy(stream));
+  // A receipt must not consume an asynchronous error before a real barrier.
+  CHECK(cudaMemcpyAsync(dst, reinterpret_cast<void*>(1), 1, cudaMemcpyDeviceToDevice, nullptr));
+  for (int i = 0; i < 64; ++i)
+    CHECK(cudaMemcpyAsync(dst, src, 1, cudaMemcpyDeviceToDevice, nullptr));
+  EXPECT(cudaDeviceSynchronize() != cudaSuccess, "missing deferred error");
+  CHECK(cudaDeviceSynchronize());
+  CHECK(cudaFree(src));
+  CHECK(cudaFree(dst));
+  return g_failures != 0;
+}
+#endif
+
 int main() {
+#if CUDART_VERSION >= 13000
+  if (std::getenv("RGPU_TEST_WAN")) return wan_test();
+#endif
   int runtime_version = 0, driver_version = 0;
   CHECK(cudaRuntimeGetVersion(&runtime_version));
   CHECK(cudaDriverGetVersion(&driver_version));
   std::printf("runtime %d, driver %d\n", runtime_version, driver_version);
 
+  EXPECT(runtime_version == CUDART_VERSION, "runtime ABI version");
+#if CUDART_VERSION >= 13000
+  EXPECT(driver_version == 13020, "expected CUDA 13.2 fake driver");
+#endif
   int count = 0;
   CHECK(cudaGetDeviceCount(&count));
   EXPECT(count > 0, "expected at least one device");
@@ -122,8 +194,46 @@ int main() {
       CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, &kernel, 128, 64));
       EXPECT(blocks == 31, "occupancy at 128 threads with shared memory should be 31");
     }
+#if CUDART_VERSION >= 13000
+    cudaKernel_t token = nullptr;
+    CHECK(__cudaGetKernel(&token, &kernel));
+    unsigned long long a = 0x1111111111111111ull, b = 0x2222222222222222ull;
+    unsigned long long c = 0x3333333333333333ull;
+    int n = 42;
+    void* args[] = {&a, &b, &c, &n};
+    CHECK(__cudaLaunchKernel(token, dim3(1), dim3(32), args, 0, nullptr));
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(1);
+    config.blockDim = dim3(32);
+    CHECK(cudaLaunchKernelExC(&config, &kernel, args));
+    CHECK(cudaDeviceSynchronize());
+#endif
     __cudaUnregisterFatBinary(module);
   }
+
+#if CUDART_VERSION >= 13000
+  cudaMemPoolProps props{};
+  props.allocType = cudaMemAllocationTypePinned;
+  props.location.type = cudaMemLocationTypeDevice;
+  cudaMemPool_t pool = nullptr;
+  CHECK(cudaMemPoolCreate(&pool, &props));
+  unsigned long long threshold = 1ull << 35, actual = 0;
+  CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+  CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &actual));
+  EXPECT(actual == threshold, "64-bit pool threshold");
+  int device = -1;
+  CHECK(cudaStreamGetDevice(nullptr, &device));
+  EXPECT(device == 0, "default stream device");
+  void* pooled = nullptr;
+  CHECK(cudaMallocFromPoolAsync(&pooled, 16, pool, nullptr));
+  int rows[] = {11, 22, 33, 44}, result[2]{};
+  CHECK(cudaMemcpy2DAsync(pooled, 8, rows, 8, 4, 2, cudaMemcpyHostToDevice, nullptr));
+  CHECK(cudaMemcpy2DAsync(result, 4, pooled, 8, 4, 2, cudaMemcpyDeviceToHost, nullptr));
+  CHECK(cudaFreeAsync(pooled, nullptr));
+  CHECK(cudaDeviceSynchronize());
+  EXPECT(result[0] == 11 && result[1] == 33, "pitched pool copy");
+  CHECK(cudaMemPoolDestroy(pool));
+#endif
 
   // A data round trip through the runtime's own memory calls.
   const size_t n = 256 * 1024;

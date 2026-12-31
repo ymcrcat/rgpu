@@ -91,6 +91,8 @@ struct Inventory {
   // device or generation (Item's defaults), a context teardown never forgets
   // them, and expiry unloads each unconditionally with cuLibraryUnload.
   Items libraries;
+  // Only explicitly created pools. Default pools are owned by the driver.
+  Items pools;
   // Virtual memory management (cuMemAddressReserve / cuMemCreate / cuMemMap).
   // Like a library, none of it belongs to a context, so a teardown never
   // forgets it and expiry gives it back unconditionally. There are three

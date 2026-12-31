@@ -49,7 +49,11 @@ std::mutex g_mu;
 // --- devices ---------------------------------------------------------------
 
 constexpr int kMaxDevices = 16;
+#ifdef RGPU_MAX_DRIVER_VERSION
+constexpr int kFakeDriverVersion = RGPU_MAX_DRIVER_VERSION;
+#else
 constexpr int kFakeDriverVersion = 12080;
+#endif
 
 // Read once. A value that does not parse is a broken test setup, and running
 // on with one device instead would turn it into a confusing pass or fail
@@ -242,7 +246,7 @@ Objects g_modules, g_streams, g_events, g_graphs, g_graph_execs;
 // recorded under no context (nullptr): a context destroy, a primary-context
 // reset or a last release never takes it, exactly as with the context-less
 // graph objects. Only cuLibraryUnload gives it back.
-Objects g_libraries;
+Objects g_libraries, g_pools;
 
 // Virtual memory management: an address range is reserved, device memory is
 // created separately, and the one is mapped onto the other. None of the three
@@ -1076,6 +1080,17 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dst, const void* src, size_t n,
   return cuMemcpyHtoD_v2(dst, src, n);
 }
 
+CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dst, CUdeviceptr src, size_t n,
+                              CUstream stream) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  void *from = nullptr, *to = nullptr;
+  CUresult r = stream_ok_locked(stream);
+  if (r == CUDA_SUCCESS) r = range_locked(src, n, &from);
+  if (r == CUDA_SUCCESS) r = range_locked(dst, n, &to);
+  if (r == CUDA_SUCCESS) std::memmove(to, from, n);
+  return r;
+}
+
 CUresult cuMemcpyDtoH_v2(void* dst, CUdeviceptr src, size_t n) {
   if (!dst) return CUDA_ERROR_INVALID_VALUE;
   std::lock_guard<std::mutex> lk(g_mu);
@@ -1258,6 +1273,74 @@ CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
 // destroyed under this thread is reported the way every other call here
 // reports it; a primary context is on its device whether or not it is
 // initialised.
+// Model explicit pools and their release threshold. Allocations complete
+// synchronously in the fake, so they can reuse its ordinary backing store.
+static std::map<CUmemoryPool, cuuint64_t> pool_thresholds;
+
+CUresult cuMemPoolCreate(CUmemoryPool* pool, const CUmemPoolProps* props) {
+  if (!pool || !props || props->allocType != CU_MEM_ALLOCATION_TYPE_PINNED ||
+      props->location.type != CU_MEM_LOCATION_TYPE_DEVICE)
+    return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lk(g_mu);
+  *pool = reinterpret_cast<CUmemoryPool>(mint_in_locked(&g_pools, 0xB00u, nullptr));
+  pool_thresholds[*pool] = 0;
+  rgpu_fake::count(rgpu_fake::kPool, 1);
+  return CUDA_SUCCESS;
+}
+
+CUresult cuMemPoolDestroy(CUmemoryPool pool) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!pool_thresholds.erase(pool)) {
+    rgpu_fake::count(rgpu_fake::kStale, 1);
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
+  rgpu_fake::count(rgpu_fake::kPool, -1);
+  g_pools.erase(reinterpret_cast<unsigned long long>(pool));
+  return CUDA_SUCCESS;
+}
+
+CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void* value) {
+  if (!value || attr != CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = pool_thresholds.find(pool);
+  if (it == pool_thresholds.end()) return CUDA_ERROR_INVALID_HANDLE;
+  std::memcpy(&it->second, value, sizeof(it->second));
+  return CUDA_SUCCESS;
+}
+
+CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr, void* value) {
+  if (!value || attr != CU_MEMPOOL_ATTR_RELEASE_THRESHOLD) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = pool_thresholds.find(pool);
+  if (it == pool_thresholds.end()) return CUDA_ERROR_INVALID_HANDLE;
+  std::memcpy(value, &it->second, sizeof(it->second));
+  return CUDA_SUCCESS;
+}
+
+CUresult cuMemAllocFromPoolAsync(CUdeviceptr* ptr, size_t size, CUmemoryPool pool,
+                                 CUstream stream) {
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!pool_thresholds.count(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  }
+  CUresult r = stream_ok(stream);
+  return r == CUDA_SUCCESS ? cuMemAlloc_v2(ptr, size) : r;
+}
+
+CUresult cuMemFreeAsync(CUdeviceptr ptr, CUstream stream) {
+  CUresult r = stream_ok(stream);
+  return r == CUDA_SUCCESS ? cuMemFree_v2(ptr) : r;
+}
+
+CUresult cuStreamGetDevice(CUstream stream, CUdevice* device) {
+  if (!device) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lk(g_mu);
+  CUcontext ctx = nullptr;
+  CUresult r = stream_ok_locked(stream, &ctx);
+  if (r == CUDA_SUCCESS) *device = device_of_locked(ctx);
+  return r;
+}
+
 CUresult cuCtxGetDevice(CUdevice* device) {
   if (!device) return CUDA_ERROR_INVALID_VALUE;
   std::lock_guard<std::mutex> lk(g_mu);
@@ -1659,6 +1742,21 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec* exec, CUgraph graph,
   }
   *exec = reinterpret_cast<CUgraphExec>(h);
   rgpu_fake::count(rgpu_fake::kGraphExec, 1);
+  return CUDA_SUCCESS;
+}
+
+CUresult cuGraphGetNodes(CUgraph graph, CUgraphNode* nodes, size_t* count) {
+  if (!count || owned(g_graphs, reinterpret_cast<uint64_t>(graph),
+                      CUDA_ERROR_INVALID_VALUE) != CUDA_SUCCESS)
+    return CUDA_ERROR_INVALID_VALUE;
+  *count = nodes && *count < 2 ? *count : 2;
+  if (nodes) std::memcpy(nodes, g_nodes, *count * sizeof(*nodes));
+  return CUDA_SUCCESS;
+}
+
+CUresult cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
+  if (!type || (node != g_nodes[0] && node != g_nodes[1])) return CUDA_ERROR_INVALID_VALUE;
+  *type = node == g_nodes[0] ? CU_GRAPH_NODE_TYPE_KERNEL : CU_GRAPH_NODE_TYPE_MEMCPY;
   return CUDA_SUCCESS;
 }
 

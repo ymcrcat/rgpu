@@ -35,6 +35,7 @@ enum Kind {
   // context and outlives any context's destruction - so, unlike a module, it is
   // never taken by a context teardown and only cuLibraryUnload gives it back.
   kLibrary,
+  kPool,
   // Device memory made with cuMemCreate and not yet given back, and address
   // ranges reserved with cuMemAddressReserve and not yet freed. Neither
   // belongs to a context. The memory goes back only when its handle has been

@@ -2,6 +2,7 @@
 # Install the client libraries so CUDA programs on this machine find them.
 #
 #   ./scripts/install.sh                     # into /opt/rgpu, plus an `rgpu` command
+#   ./scripts/install.sh --cuda13 --prefix /opt/rgpu13  # runtime and driver only
 #   ./scripts/install.sh --system            # and preload for every process
 #   ./scripts/install.sh --prefix DIR --from BUILD_DIR
 #
@@ -24,10 +25,12 @@ set -euo pipefail
 PREFIX=/opt/rgpu
 FROM=build
 SYSTEM=0
+CUDA13=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix) PREFIX=$2; shift 2 ;;
     --from) FROM=$2; shift 2 ;;
+    --cuda13) CUDA13=1; shift ;;
     --system) SYSTEM=1; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
@@ -36,7 +39,11 @@ done
 
 # libcuda last: the others are what PyTorch asks for by name, and the driver
 # is what they all end up calling.
-LIBS=(libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcudnn.so.9 libcuda.so.1)
+if (( CUDA13 )); then
+  LIBS=(libcudart.so.13 libcuda.so.1)
+else
+  LIBS=(libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcudnn.so.9 libcuda.so.1)
+fi
 
 # A library built for the wrong architecture fails later with a message about
 # something else entirely, so check here. The ELF machine field says which.

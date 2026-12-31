@@ -69,6 +69,29 @@ target_link_libraries(rgpu_cudart PRIVATE rgpu_client Threads::Threads)
 target_link_options(rgpu_cudart PRIVATE
   "-Wl,--version-script=${CMAKE_SOURCE_DIR}/client/cudart.map")
 
+# Build both runtime ABIs against a single, stable driver wire protocol.
+option(RGPU_CUDA13 "Also build the CUDA 13.2 runtime shim" OFF)
+if(RGPU_CUDA13)
+  set(CUDA13_ROOT "${CMAKE_SOURCE_DIR}/third_party/cuda13/nvidia/cu13" CACHE PATH
+      "CUDA 13.2 prefix with include/ and lib/libcudart.so.13")
+  if(NOT EXISTS "${CUDA13_ROOT}/include/crt/host_defines.h" OR
+     NOT EXISTS "${CUDA13_ROOT}/lib/libcudart.so.13")
+    message(FATAL_ERROR "Run scripts/fetch_cuda13.sh or set CUDA13_ROOT")
+  endif()
+  add_library(rgpu_cudart13 SHARED client/cudart_impl.cpp client/generated/cudart13_stubs.cpp)
+  target_include_directories(rgpu_cudart13 BEFORE PRIVATE "${CUDA13_ROOT}/include")
+  target_link_libraries(rgpu_cudart13 PRIVATE rgpu_client Threads::Threads)
+  set_target_properties(rgpu_cudart13 PROPERTIES OUTPUT_NAME cudart SUFFIX ".so.13"
+    LINK_DEPENDS "${CMAKE_SOURCE_DIR}/client/cudart13.map")
+  target_link_options(rgpu_cudart13 PRIVATE
+    "-Wl,--version-script=${CMAKE_SOURCE_DIR}/client/cudart13.map" "-Wl,-z,defs")
+  target_compile_definitions(rgpu_client PRIVATE RGPU_MAX_DRIVER_VERSION=13020)
+  # Link against NVIDIA's ABI, then load our implementation in run_smoke.sh.
+  add_executable(cudart13_smoke tests/cudart_smoke.cpp)
+  target_include_directories(cudart13_smoke BEFORE PRIVATE "${CUDA13_ROOT}/include")
+  target_link_libraries(cudart13_smoke PRIVATE "${CUDA13_ROOT}/lib/libcudart.so.13")
+endif()
+
 # ---------------------------------------------------------------------------
 # Client: a stand-in for libcublas.so.12.
 #
@@ -208,7 +231,7 @@ set_tests_properties(fake_cuda PROPERTIES ENVIRONMENT RGPU_FAKE_DEVICES=2)
 # The GPU-free end-to-end test: client stubs and server dispatch over a real
 # socket, with a fake driver underneath.
 add_test(NAME remoting
-  COMMAND ${CMAKE_SOURCE_DIR}/tests/run_smoke.sh ${CMAKE_BINARY_DIR})
+  COMMAND ${CMAKE_SOURCE_DIR}/tests/run_smoke.sh ${CMAKE_BINARY_DIR} ${RGPU_CUDA13})
 
 # The remoting smoke test links the shim, so its CUDA calls go over the wire.
 add_executable(rpc_smoke tests/rpc_smoke.cpp)
@@ -351,6 +374,9 @@ set_target_properties(rgpu_server_fake PROPERTIES
   # The fake driver is compiled into this binary, so its symbols must be in the
   # dynamic table for dlsym(RTLD_DEFAULT) to find them.
   ENABLE_EXPORTS ON)
+if(RGPU_CUDA13)
+  target_compile_definitions(rgpu_server_fake PRIVATE RGPU_MAX_DRIVER_VERSION=13020)
+endif()
 target_link_libraries(rgpu_server_fake PRIVATE Threads::Threads)
 target_compile_options(rgpu_server_fake PRIVATE -Wno-deprecated-declarations)
 target_link_libraries(rgpu_server_fake PRIVATE ${CMAKE_DL_LIBS})
