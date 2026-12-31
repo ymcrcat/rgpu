@@ -1047,7 +1047,17 @@ int hold_and_wait(int ready_fd) {
   Held held;
   take_resources(dev, &held, /*own_context=*/true);
   CUdeviceptr extra = 0;
-  CHECK(cuMemAlloc(&extra, kBytes));
+  // The first pool must be forgotten at explicit destruction. Leave
+  // the second pool and its allocation to the session expiry path.
+  CUmemPoolProps props{};
+  props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+  props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  props.location.id = dev;
+  CUmemoryPool pool = nullptr;
+  CHECK(cuMemPoolCreate(&pool, &props));
+  CHECK(cuMemPoolDestroy(pool));
+  CHECK(cuMemPoolCreate(&pool, &props));
+  CHECK(cuMemAllocFromPoolAsync(&extra, kBytes, pool, held.stream));
 
   // Everything above returns a value, so it has already reached the server;
   // this is belt and braces for anything that might be batched.
@@ -1180,6 +1190,7 @@ int main(int argc, char** argv) {
   // Without this the rest would pass against a server that had never heard of
   // the child at all.
   if (field(both, "allocs") < field(baseline, "allocs") + 3 ||
+      field(both, "pools") != field(baseline, "pools") + 1 ||
       field(both, "retains") < field(baseline, "retains") + 1 ||
       field(both, "contexts") < field(baseline, "contexts") + 1) {
     std::fprintf(stderr,

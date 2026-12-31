@@ -1273,12 +1273,17 @@ CUresult cuMemPoolCreate(CUmemoryPool* pool, const CUmemPoolProps* props) {
   std::lock_guard<std::mutex> lk(g_mu);
   *pool = reinterpret_cast<CUmemoryPool>(mint_in_locked(&g_pools, 0xB00u, nullptr));
   pool_thresholds[*pool] = 0;
+  rgpu_fake::count(rgpu_fake::kPool, 1);
   return CUDA_SUCCESS;
 }
 
 CUresult cuMemPoolDestroy(CUmemoryPool pool) {
   std::lock_guard<std::mutex> lk(g_mu);
-  if (!pool_thresholds.erase(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  if (!pool_thresholds.erase(pool)) {
+    rgpu_fake::count(rgpu_fake::kStale, 1);
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
+  rgpu_fake::count(rgpu_fake::kPool, -1);
   g_pools.erase(reinterpret_cast<unsigned long long>(pool));
   return CUDA_SUCCESS;
 }
